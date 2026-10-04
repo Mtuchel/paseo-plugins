@@ -419,7 +419,8 @@ its next tool call (that call is stopped and the reason follows as a message) or
 providers only get the message. A label that was there when the agent started does nothing;
 remove and add it again to ask once more.
 
-**Plan advisor.** Every plan a ticket agent writes gets a second opinion before it reaches you.
+**Plan advisor.** Every plan a ticket agent writes gets a second opinion before it reaches you,
+except a project planner's work order (see "Projects").
 The planner (the model you launch tickets with; the model guard keeps it there) creates a GPT-6
 Astra advisor (`omp/openai-codex/gpt-6-astra`, thinking `medium`) with Paseo's `create_agent`, in
 its own workspace, so the advisor can read the same code. Both work from the same ticket context:
@@ -445,6 +446,13 @@ plan you review always comes from the ticket agent. An advisor that cannot be cr
 provider error) is recorded as `unavailable` only when the plan's advisor section says so and gives
 the same reason. Claude and Codex planners get the steps as instructions when they launch in a
 planning policy, without the gate.
+
+A project planner (a ticket with the `paseo-planner` label, `<trigger>-planner` in general) skips
+the advisor: its launch instructions carry no advisor steps, and the plugin sets
+`LINEAR_TICKETS_ADVISOR=off` for it, so the extension neither offers `record_plan_advice` nor gates
+its submission. Its work order is approved without you and never judged by the risk policy, so a
+review would only add cost and time (and a planner idling while its advisor works can be archived
+as idle). Its Linear tools stay limited like every ticket agent's.
 
 **Plan risk and auto-approval.** Every ticket plan ends with a `## Risk and impact` section, before
 `## Advisor review`, in a fixed format ([`shared/plan-risk.ts`](shared/plan-risk.ts)): affected
@@ -662,7 +670,8 @@ every 2 minutes.
   listed in its description with the new ones marked, and the code, and plans which tickets
   block which (because one builds on another, or both touch the same files), which must wait for
   you, and which may need you while they run. Its plan is always approved automatically: it only
-  changes Linear, and every ticket still plans on its own. Its `## Work order` section holds a
+  changes Linear, and every ticket still plans on its own. So it gets no plan advisor and writes
+  no risk rating (see "Plan advisor"). Its `## Work order` section holds a
   block like:
 
   ````

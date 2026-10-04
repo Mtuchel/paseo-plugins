@@ -438,7 +438,7 @@ export function plannerBrief(projectName: string, work: ProjectIssue[], unplanne
       "- Tickets not mentioned are handed out as soon as they are unblocked; independent tickets run in parallel.",
       "- One change per line, a reason only after a colon (`TUC-1 blocks TUC-2, TUC-3` is not read: write two lines). A block Paseo cannot read line by line is sent back to you.",
     ].join("\n"),
-    "Rate the work order itself in the plan's `## Risk and impact` section (the advisor record needs it), not the tickets: it only changes Linear (blocking relations and labels), and every ticket still plans and is approved on its own. That is impact 0 with reversibility `revert`. The work order is applied without the owner, so anything that needs them goes under `hold` or `attended`.",
+    "The work order is applied without the owner, so anything that needs them goes under `hold` or `attended`.",
     "Once you submit the plan, Paseo approves it automatically, writes the order into Linear and closes this ticket. Nothing is left to implement then: stop.",
     `## Open tickets (${work.length})\n\n${lines.join("\n")}`,
   ].join("\n\n");

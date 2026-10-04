@@ -223,7 +223,8 @@ test("a plan goes to the owner, with the rating and why, when anything the polic
 });
 
 test("a project planner's work order is approved on submission and handed to the project flow, without a Linear read that could fail", async () => {
-  const order = `# Work order\n\n## Work order\n\n\`\`\`project-order\nTUC-12 blocks TUC-15\n\`\`\`\n\n${RISKY(3).replace(/^# Plan\n\n1\. Add the column to the report\.\n\n/, "")}`;
+  // As planners write it: no risk rating, no advisor review, and no `advised` event before it.
+  const order = "# Work order\n\n## Work order\n\n```project-order\nTUC-12 blocks TUC-15\n```\n";
   const { calls, linear, paseo } = setup({ "linear.issueId": "planner-1", "linear.identifier": "TUC-90" });
   // Linear's hourly limit: the old risk check failed here and parked the work order for the owner.
   linear.issueState = async () => { throw new Error("Linear's hourly request limit is reached"); };

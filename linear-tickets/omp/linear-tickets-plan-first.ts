@@ -18,6 +18,8 @@
 //   record is therefore checked in its own handler, so a record listed before the submit in the
 //   same message counts, and a plan write or edit queued in that message holds both back. Subagents
 //   (`task` children, which share the environment but cannot create an advisor) are not gated.
+//   Neither is a project planner (LINEAR_TICKETS_ADVISOR=off, set by the plugin for tickets with
+//   the planner label): its work order is approved without the owner, so it gets no record tool.
 //   The record also needs the plan's `## Risk and impact` section (shared/plan-risk.ts) and drops an
 //   `advised` event with the verdict and the plan text's hash, from which the plugin's Plannotator
 //   bridge decides whether the plan is approved without the owner (README, "Plan risk and
@@ -39,7 +41,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
-import { ADVISOR_MODEL, ADVISOR_SECTION, ADVISOR_THINKING, advisorSteps, RECORD_ADVICE_TOOL } from "../shared/plan-advisor";
+import { ADVISOR_ENV, ADVISOR_MODEL, ADVISOR_SECTION, ADVISOR_THINKING, advisorSteps, RECORD_ADVICE_TOOL } from "../shared/plan-advisor";
 import { parsePlanRisk } from "../shared/plan-risk";
 
 type Phase = "idle" | "planning" | "executing";
@@ -68,6 +70,8 @@ const POLICY = process.env.LINEAR_TICKETS_PLAN;
 // Every ticket agent carries its ticket; the saved ticket prompt is optional (its save can fail).
 const TICKET = process.env.LINEAR_TICKETS_ISSUE;
 const CONTEXT = process.env.LINEAR_TICKETS_CONTEXT || null;
+// A ticket agent whose plan goes through the advisor: every one but a project planner.
+const ADVISED = Boolean(TICKET) && process.env[ADVISOR_ENV] !== "off";
 const AGENT_ID = process.env.PASEO_AGENT_ID;
 const PASEO_CLI = process.env.PASEO_CLI || "paseo";
 const HOME = process.env.PASEO_HOME?.replace(/^~(?=\/|$)/, homedir()) || join(homedir(), ".paseo");
@@ -393,6 +397,8 @@ export default function linearTicketsPlanFirst(pi: ExtensionApi): void {
     if (linearTool) {
       return { block: true, reason: `Stopped by the linear-tickets plugin: ${linearTool} would act as the owner. Ticket agents change Linear only through the ${TICKET_TOOL_PREFIX}* tools, which write as Paseo: comments and relations on any issue, status and links on your ticket and the issues you created, create_issue for follow-ups. Reading with the Linear tools is fine. For anything else in Linear, ask the owner (or add a manual task).` };
     }
+    // Everything below serves the advisor gate.
+    if (!ADVISED) return undefined;
     if (event.toolName === "write" || event.toolName === "edit") {
       // omp gives an edit's targets as `paths` (hashline patches) or `path`; an apply_patch edit
       // names them only in its `input` headers (`*** Update File: PLAN.md`, `*** Move to: …`).
@@ -435,7 +441,7 @@ export default function linearTicketsPlanFirst(pi: ExtensionApi): void {
     };
   });
 
-  if (TICKET) pi.registerTool({
+  if (ADVISED) pi.registerTool({
     name: RECORD_ADVICE_TOOL,
     label: "Record Plan Advice",
     description: `Record that your GPT-6 Astra plan advisor reviewed the plan file in its current form, so it can be submitted to the owner. Verdict: agreed (no open points), disagreements (open points listed in the plan's "## ${ADVISOR_SECTION}" section) or unavailable (the advisor could not be created; give the reason). Call it after the last edit to the plan; any later edit needs a new review and record.`,

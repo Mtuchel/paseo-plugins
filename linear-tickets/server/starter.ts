@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { TicketDetail } from "../shared/contracts";
-import { advisorSteps } from "../shared/plan-advisor";
+import { ADVISOR_ENV, advisorSteps } from "../shared/plan-advisor";
 import { mappedBaseBranch, mappingLabel, type ProjectMapping } from "../shared/mapping";
 import { Capacity } from "./capacity";
 import { dispatchLabels } from "./dispatch";
@@ -39,7 +39,8 @@ export const UNTRUSTED_NOTE = [
 // owner's threshold, the owner the rest.
 export const PLAN_REQUIRED_NOTE = "Every ticket gets a plan first. Investigate and write a plan; do not change code until it is approved, by the owner or automatically when its risk rating is within the owner's threshold. Keep the plan as short as the ticket allows: a one-line fix needs a few lines of plan, not a document.";
 // Every plan a ticket agent writes gets a second opinion before the owner sees it (README, "Plan
-// advisor"). omp planners have the extension's record tool and submission gate.
+// advisor"), except a project planner's work order, which never reaches the owner. omp planners
+// have the extension's record tool and submission gate.
 export function advisorNote(providerKey: string): string {
   return advisorSteps({ omp: providerKey === "omp" });
 }
@@ -80,12 +81,16 @@ export type PlanSetup = { untrusted: boolean; policy: PlanPolicy | null; modeId:
 
 // What a ticket's launch looks like under its plan policy: mode, instructions, and the agent
 // label and environment the omp extension and write-back read. Shared by every launch path.
-export async function planSetup(linear: Pick<LinearService, "issueState" | "viewerId" | "appUserId" | "issueDocument">, issueId: string, provider: string, usualModeId: string | undefined): Promise<PlanSetup> {
+// `plannerLabel`: the label of a project's planner ticket (dispatchLabels(...).planner).
+export async function planSetup(linear: Pick<LinearService, "issueState" | "viewerId" | "appUserId" | "issueDocument">, issueId: string, provider: string, usualModeId: string | undefined, plannerLabel: string): Promise<PlanSetup> {
   const state = await linear.issueState(issueId);
   const untrusted = isUntrusted(state, await linear.viewerId(), await linear.appUserId());
   const policy = planPolicy(state.labels);
   const plan = await linear.issueDocument(issueId, `Plan: ${state.identifier}`).catch(() => null);
   const providerKey = provider.split("/")[0];
+  // A planner's work order is approved automatically (README, "Projects"): no advisor steps, and
+  // the omp extension does not gate its submission on advice.
+  const planner = hasLabel(state.labels, plannerLabel.toLowerCase());
   return {
     untrusted,
     policy,
@@ -93,11 +98,11 @@ export async function planSetup(linear: Pick<LinearService, "issueState" | "view
     modeId: policy ? SAFE_MODES[providerKey] ?? usualModeId : usualModeId,
     notes: [
       policy ? (untrusted ? UNTRUSTED_NOTE : PLAN_REQUIRED_NOTE) : untrusted ? UNTRUSTED_TEXT : "",
-      policy ? advisorNote(providerKey) : approvedPlanNote(state.identifier, plan),
+      policy ? (planner ? "" : advisorNote(providerKey)) : approvedPlanNote(state.identifier, plan),
       policy ? sentBackPlanNote(state.identifier, plan) : "",
     ].filter(Boolean),
     labels: policy ? { [PLAN_POLICY_LABEL]: policy } : {},
-    env: policy ? { [PLAN_POLICY_ENV]: policy } : {},
+    env: { ...(policy ? { [PLAN_POLICY_ENV]: policy } : {}), ...(planner ? { [ADVISOR_ENV]: "off" } : {}) },
   };
 }
 
@@ -166,7 +171,7 @@ export class TicketStarter {
     const project = await findProject(paseo, mapping.projectId);
     const target = project.projectCustomName || project.projectDisplayName || mapping.label;
     const resume = options.fresh ? null : await this.deps.handover?.resumeTarget(issueId);
-    const setup = await planSetup(this.deps.linear, issueId, preference.model, preference.modeId);
+    const setup = await planSetup(this.deps.linear, issueId, preference.model, preference.modeId, dispatchLabels(settings.dispatch.label).planner);
     const base = {
       id: issueId,
       projectId: mapping.projectId,

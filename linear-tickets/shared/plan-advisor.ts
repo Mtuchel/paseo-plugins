@@ -1,7 +1,7 @@
 // Plan advisor (README, "Plan advisor"): every ticket plan gets a second opinion from GPT-6 Astra
 // before the owner reviews it, including its own risk rating (shared/plan-risk.ts). Shared by the
 // server (launch instructions) and the omp extension (omp/linear-tickets-plan-first.ts), which
-// blocks plan submission until the advice is recorded.
+// blocks plan submission until the advice is recorded. Project planners are exempt (ADVISOR_ENV).
 // Dependency-free: the extension imports it from outside the plugin's build.
 
 import { RISK_SECTION, riskSteps } from "./plan-risk";
@@ -13,6 +13,10 @@ export const ADVISOR_THINKING = "medium";
 export const ADVISOR_MAX_ROUNDS = 3;
 export const ADVISOR_SECTION = "Advisor review";
 export const RECORD_ADVICE_TOOL = "record_plan_advice";
+// Set to "off" by the plugin for a project planner (README, "Projects"): its work order is approved
+// without the owner and never judged by the risk policy, so an advisor would only add cost and
+// delay. The extension then neither gates its submission nor offers the record tool.
+export const ADVISOR_ENV = "LINEAR_TICKETS_ADVISOR";
 
 // The steps the planner follows. `contextPath`: the saved ticket prompt when known (the extension
 // knows it); undefined points at the environment variable (launch instructions, written before the

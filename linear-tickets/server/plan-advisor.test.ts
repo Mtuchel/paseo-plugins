@@ -348,3 +348,27 @@ test("outside ticket agents the Linear tools are not blocked", async () => {
   assert.equal(await outcome({}), null);
   assert.equal((await outcome({ LINEAR_TICKETS_ISSUE: "ENG-1" }))?.block, true, "the same load blocks it for a ticket agent");
 });
+
+test("a project planner submits its work order without an advisor review; every other ticket agent is still gated", async () => {
+  // Each case loads the extension in its own process: it reads its environment when it loads.
+  const cwd = mkdtempSync(join(root, "planner-"));
+  writeFileSync(join(cwd, "PLAN.md"), "# Work order\n\n## Work order\n\n```project-order\nTUC-12 blocks TUC-15\n```\n");
+  const script = `
+    const { default: extension } = await import(process.env.EXTENSION);
+    let gate;
+    const tools = [];
+    extension({ on: (event, handler) => { if (event === "tool_call") gate = handler; }, events: { emit() {} }, appendEntry() {}, sendMessage() {}, registerTool: (tool) => tools.push(tool.name), zod: { object: () => ({}), string: () => ({ optional: () => ({}) }), enum: () => ({}) } });
+    const ctx = { cwd: process.env.PLAN_CWD, sessionManager: { getBranch: () => [] } };
+    const submit = await gate({ toolName: "plannotator_submit_plan", input: { filePath: "PLAN.md" } }, ctx);
+    const propose = await gate({ toolName: "write", input: { path: "xd://plannotator_submit_plan", content: JSON.stringify({ filePath: "PLAN.md" }) } }, ctx);
+    const linear = await gate({ toolName: "mcp__linear_save_comment", input: { issueId: "ENG-1", body: "x" } }, ctx);
+    process.stdout.write(JSON.stringify({ submit: submit?.block ?? false, propose: propose?.block ?? false, linear: linear?.block ?? false, record: tools.includes("record_plan_advice") }));
+  `;
+  const outcome = async (extra: Record<string, string>) => {
+    const env = { PATH: process.env.PATH ?? "", PASEO_AGENT_ID: "planner-9", PASEO_HOME: root, PLAN_CWD: cwd, LINEAR_TICKETS_ISSUE: "TUC-90", EXTENSION: new URL("../omp/linear-tickets-plan-first.ts", import.meta.url).href, ...extra };
+    const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: fileURLToPath(new URL("..", import.meta.url)), env });
+    return JSON.parse(stdout) as { submit: boolean; propose: boolean; linear: boolean; record: boolean };
+  };
+  assert.deepEqual(await outcome({ LINEAR_TICKETS_ADVISOR: "off" }), { submit: false, propose: false, linear: true, record: false }, "the planner submits freely, and still writes Linear only through the plugin");
+  assert.deepEqual(await outcome({}), { submit: true, propose: true, linear: true, record: true }, "the same load gates a ticket agent");
+});

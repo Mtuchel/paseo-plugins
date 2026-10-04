@@ -362,6 +362,21 @@ test("every ticket starts plan-first; someone else's ticket is marked untrusted;
   assert.deepEqual(mine.launches[0], { modeId: "full", instructions: `${PLAN_REQUIRED_NOTE}\n\n${advisorNote("omp")}\n\n${QUESTIONS_NOTE}`, labels: { "linear.plan": "required" }, env: { LINEAR_TICKETS_PLAN: "required" }, markInProgress: false });
 });
 
+test("a project planner launches without the plan advisor and tells the omp extension not to gate it; every other ticket keeps the advisor", async () => {
+  // TUC-641: the planner ran two advisor rounds for a work order the plugin approves on its own.
+  const planner = starterHarness({ creatorId: APP, labels: [{ id: "p", name: "Paseo-Planner" }], blockedBy: [] }, 0);
+  await planner.starter.start("i1", planner.paseo, settings, { retryHint: "retry" });
+  assert.deepEqual(planner.launches[0], { modeId: "full", instructions: `${PLAN_REQUIRED_NOTE}\n\n${QUESTIONS_NOTE}`, labels: { "linear.plan": "required" }, env: { LINEAR_TICKETS_PLAN: "required", LINEAR_TICKETS_ADVISOR: "off" }, markInProgress: false });
+  // The planner label follows the trigger label; a ticket with another workspace's planner label is a ticket.
+  const renamed = { ...settings, dispatch: { ...settings.dispatch, label: "robot" } };
+  const other = starterHarness({ creatorId: APP, labels: [{ id: "p", name: "paseo-planner" }], blockedBy: [] }, 0);
+  await other.starter.start("i1", other.paseo, renamed, { retryHint: "retry" });
+  assert.deepEqual({ instructions: other.launches[0].instructions, env: other.launches[0].env }, { instructions: `${PLAN_REQUIRED_NOTE}\n\n${advisorNote("omp")}\n\n${QUESTIONS_NOTE}`, env: { LINEAR_TICKETS_PLAN: "required" } });
+  const robot = starterHarness({ creatorId: APP, labels: [{ id: "p", name: "robot-planner" }], blockedBy: [] }, 0);
+  await robot.starter.start("i1", robot.paseo, renamed, { retryHint: "retry" });
+  assert.deepEqual(robot.launches[0].env, { LINEAR_TICKETS_PLAN: "required", LINEAR_TICKETS_ADVISOR: "off" });
+});
+
 test("tickets the Paseo app wrote are trusted like the owner's, unless they came from the feedback intake or the app is unknown here", async () => {
   assert.equal(isUntrusted({ creatorId: APP, labels: [] }, OWNER, APP), false);
   assert.equal(isUntrusted({ creatorId: APP, labels: [{ name: "feedback" }] }, OWNER, APP), true);
