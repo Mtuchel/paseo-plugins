@@ -352,7 +352,7 @@ const REPAIR_IDS_BATCH = 50;
 // decisions on dependencies; everything else reads ISSUE_CORE_QUERY (498 against 8 points).
 export const ISSUE_STATE_QUERY = `query issueState($id: String!) {
   issue(id: $id) {
-    id identifier title priority createdAt state { id name type } team { id } project { id } creator { id } labels(first: 50) { nodes { id name } } attachments(first: 50) { nodes { url } }
+    id identifier title priority createdAt state { id name type } team { id } project { id } creator { id } delegate { id } labels(first: 50) { nodes { id name } } attachments(first: 50) { nodes { url } }
     inverseRelations(first: 50) { nodes { type issue { identifier state { name type } attachments(first: 25) { nodes { url sourceType metadata } } } } }
     relations(first: 50) { nodes { type relatedIssue { state { type } } } }
   }
@@ -386,11 +386,12 @@ export const ISSUE_STATUSES_QUERY = `query issueStatuses($ids: [ID!]!, $first: I
 }`;
 // Everything the queue's admission decides on (TicketStarter.admission), for up to 50 waiting
 // tickets in one request: measured 2026-10-09 on 50 live tickets, 502 points against 498 for one
-// `issueState` read (README, "Rate limits"). Parsed by the same function as `issueState`.
+// `issueState` read (README, "Rate limits"), before both reads added `delegate { id }` (the queue's
+// unassigned check; not measured since). Parsed by the same function as `issueState`.
 export const ADMISSION_STATES_BATCH = 50;
 export const ADMISSION_STATES_QUERY = `query admissionStates($ids: [ID!]!, $first: Int!) {
   issues(first: $first, filter: { id: { in: $ids } }) { nodes {
-    id identifier title priority createdAt state { id name type } project { id } labels(first: 50) { nodes { id name } }
+    id identifier title priority createdAt state { id name type } project { id } delegate { id } labels(first: 50) { nodes { id name } }
     inverseRelations(first: 50) { nodes { type issue { id identifier state { name type } attachments(first: 25) { nodes { url sourceType metadata } } } } }
     relations(first: 50) { nodes { type relatedIssue { state { type } } } }
   } }
@@ -483,12 +484,16 @@ function groupIssue(node: Record<string, unknown>): GroupIssue {
 // `unblocks`: how many open tickets this one blocks. `priority`: Linear's 1 (urgent) … 4 (low), 0 none.
 // `queueBlocker`: the title carries QUEUE_BLOCKER_TITLE_PREFIX (the title the alert tool writes);
 // the scheduler gives such a ticket the next free slot (README, "Who starts next"). Absent: not one.
+// `delegateId`: the app the ticket is assigned to, null for none; absent where the read did not ask
+// for it, so it is never taken for "unassigned" (the queue drops an unassigned thread, see startQueued).
 export type IssueState = {
   id: string; identifier: string; status: string; statusId: string; statusType: string; teamId: string | null; projectId: string | null; creatorId: string | null;
   labels: { id: string; name: string }[]; attachmentUrls: string[]; blockedBy: string[]; priority: number; createdAt: string; unblocks: number; queueBlocker?: boolean;
+  delegateId?: string | null;
 };
-// The part of IssueState that ADMISSION_STATES_QUERY reads: what TicketStarter.admission decides on.
-export type AdmissionState = Pick<IssueState, "id" | "identifier" | "status" | "statusType" | "projectId" | "labels" | "blockedBy" | "priority" | "createdAt" | "unblocks" | "queueBlocker">;
+// The part of IssueState that ADMISSION_STATES_QUERY reads: what TicketStarter.admission decides on,
+// and who the ticket is assigned to (the queue's check before it asks for a slot).
+export type AdmissionState = Pick<IssueState, "id" | "identifier" | "status" | "statusType" | "projectId" | "labels" | "blockedBy" | "priority" | "createdAt" | "unblocks" | "queueBlocker" | "delegateId">;
 // The part of IssueState that ISSUE_CORE_QUERY reads: no blockers, priority, age or title, so
 // code that decides on those cannot be handed this read (tsc rejects it).
 export type IssueCore = Pick<IssueState, "id" | "identifier" | "status" | "statusId" | "statusType" | "teamId" | "projectId" | "creatorId" | "labels" | "attachmentUrls">;
@@ -519,6 +524,7 @@ function parseIssueState(issue: Record<string, unknown>): IssueState {
     labels: labelNodes(issue.labels), attachmentUrls, blockedBy,
     priority: typeof issue.priority === "number" ? issue.priority : 0, createdAt: label(issue.createdAt), unblocks,
     queueBlocker: label(issue.title).startsWith(QUEUE_BLOCKER_TITLE_PREFIX),
+    delegateId: "delegate" in issue ? label(record(issue.delegate ?? {}).id) || null : undefined,
   };
 }
 export type IssueMetadata = Pick<IssueState, "id" | "identifier" | "labels">;
@@ -1299,8 +1305,8 @@ export class LinearService {
       const chunk = unique.slice(start, start + ADMISSION_STATES_BATCH);
       const data = record(await this.read(ADMISSION_STATES_QUERY, { ids: chunk, first: chunk.length }, (found) => connection(record(found.issues ?? {})).nodes.length === chunk.length));
       for (const node of connection(record(data.issues ?? {})).nodes.map((item) => record(item))) {
-        const { id, identifier, status, statusType, projectId, labels, blockedBy, priority, createdAt, unblocks, queueBlocker } = parseIssueState(node);
-        if (id) result.set(id, { id, identifier, status, statusType, projectId, labels, blockedBy, priority, createdAt, unblocks, queueBlocker });
+        const { id, identifier, status, statusType, projectId, labels, blockedBy, priority, createdAt, unblocks, queueBlocker, delegateId } = parseIssueState(node);
+        if (id) result.set(id, { id, identifier, status, statusType, projectId, labels, blockedBy, priority, createdAt, unblocks, queueBlocker, delegateId });
       }
     }
     return result;

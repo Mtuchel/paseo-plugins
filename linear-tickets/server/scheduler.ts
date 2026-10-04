@@ -15,10 +15,12 @@ import { planPolicy } from "./plan-policy";
 //    implements on the cheap tier, then one on the standard tier, then the rest — so the work that
 //    can finish without the owner starts first. The class only orders the line; nothing waits
 //    because of it;
-// 2. the project with the fewest agents working first, so one project takes every slot only
+// 2. tickets that have waited AGED_MS or longer, those that may need the owner first, then the
+//    longest wait, so neither project balance nor priority can hold a ticket back for good;
+// 3. the project with the fewest agents working first, so one project takes every slot only
 //    while nothing else waits, and a project that waits gets the next free slot;
-// 3. then tickets that may need the owner (`attended`), so the time they are present is used for those;
-// 4. then priority (urgent first, none last), then the ticket that unblocks the most open tickets,
+// 4. then tickets that may need the owner (`attended`), so the time they are present is used for those;
+// 5. then priority (urgent first, none last), then the ticket that unblocks the most open tickets,
 //    then the oldest.
 // While the owner is away, `attended` tickets are not admitted and take no place in the line.
 // An admitted ticket keeps its slot (a reservation) until its agent shows up or a few minutes pass.
@@ -46,7 +48,16 @@ export type Candidate = {
   // While the owner is away this ticket's night class decides first (see rankWaiting); absent:
   // class 2.
   night?: Night;
+  // When the ticket started waiting (ms), where the caller remembers it across reloads (a queued
+  // thread's `queuedAt`); otherwise the scheduler counts from the ticket's first ask (see note).
+  waitingSince?: number;
 };
+
+// Two hours: with agents that plan and implement in 30 to 60 minutes, a ticket has seen several
+// slots free by then and lost each to balance or priority. Shorter would turn the order into
+// first come, first served whenever slots are short; longer let an approved, unblocked ticket
+// wait 5 hours while later tickets started (TUC-527).
+export const AGED_MS = 2 * 60 * 60_000;
 
 export const AWAY_REASON = "Waits until you are present: it may need you while it runs.";
 export type Admission = { ok: true } | { ok: false; reason: string };
@@ -75,13 +86,18 @@ function nightClass(candidate: Candidate): number {
   return candidate.night.tier === "cheap" ? 0 : candidate.night.tier === "standard" ? 1 : 2;
 }
 
-export function rankWaiting(waiting: Candidate[], load: Map<string | null, number>, slots: number, away = false): Candidate[] {
+// `now` (ms): the time the waits are counted to (see AGED_MS).
+export function rankWaiting(waiting: Candidate[], load: Map<string | null, number>, slots: number, away = false, now = Date.now()): Candidate[] {
+  const aged = (item: Candidate) => item.waitingSince !== undefined && now - item.waitingSince >= AGED_MS;
   const loads = new Map(load);
   const left = [...waiting];
   const picked: Candidate[] = [];
   while (picked.length < slots && left.length) {
     left.sort((a, b) => Number(Boolean(b.queueBlocker)) - Number(Boolean(a.queueBlocker))
       || (away ? nightClass(a) - nightClass(b) : 0)
+      || Number(aged(b)) - Number(aged(a))
+      // Past the key above both are aged or neither is.
+      || (aged(a) ? Number(Boolean(b.attended)) - Number(Boolean(a.attended)) || a.waitingSince! - b.waitingSince! : 0)
       || (loads.get(a.projectId) ?? 0) - (loads.get(b.projectId) ?? 0)
       || Number(Boolean(b.attended)) - Number(Boolean(a.attended))
       || (a.priority || 5) - (b.priority || 5)
@@ -96,7 +112,7 @@ export function rankWaiting(waiting: Candidate[], load: Map<string | null, numbe
 }
 
 export class Scheduler {
-  private readonly waiting = new Map<string, Candidate & { seenAt: number }>();
+  private readonly waiting = new Map<string, Candidate & { seenAt: number; waitingSince: number }>();
   private readonly reserved = new Map<string, { projectId: string | null; until: number }>();
   private readonly projects = new Map<string, string | null>();
   private runningCache: { at: number; ids: string[] } | null = null;
@@ -104,11 +120,13 @@ export class Scheduler {
   constructor(private readonly deps: Deps) {}
 
   // Registers tickets as waiting without deciding, so a caller with several tickets has them all
-  // ranked before it asks for the first one.
+  // ranked before it asks for the first one. A ticket that keeps asking keeps its earliest wait
+  // start: its own `waitingSince`, or its first ask since it last left the line.
   note(candidates: Candidate[]): void {
     const now = (this.deps.now ?? Date.now)();
     for (const candidate of candidates) {
-      this.waiting.set(candidate.issueId, { ...candidate, seenAt: now });
+      const starts = [now, this.waiting.get(candidate.issueId)?.waitingSince, candidate.waitingSince].filter((at): at is number => at !== undefined && Number.isFinite(at));
+      this.waiting.set(candidate.issueId, { ...candidate, seenAt: now, waitingSince: Math.min(...starts) });
       this.projects.set(candidate.issueId, candidate.projectId);
     }
   }
@@ -146,9 +164,9 @@ export class Scheduler {
     }
     for (const { projectId } of this.reserved.values()) load.set(projectId, (load.get(projectId) ?? 0) + 1);
     const line = [...this.waiting.values()].filter((item) => !(away && item.attended));
-    const picked = rankWaiting(line, load, limit - used, away);
+    const picked = rankWaiting(line, load, limit - used, away, now);
     if (picked.some((item) => item.issueId === candidate.issueId)) return this.reserve(candidate, now);
-    const ahead = rankWaiting(line, load, line.length, away).findIndex((item) => item.issueId === candidate.issueId);
+    const ahead = rankWaiting(line, load, line.length, away, now).findIndex((item) => item.issueId === candidate.issueId);
     return { ok: false, reason: `Queued: ${limit - used} free agent slot${limit - used === 1 ? "" : "s"}, ${ahead} ticket${ahead === 1 ? "" : "s"} ahead. It starts when its turn comes.` };
   }
 

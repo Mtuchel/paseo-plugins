@@ -131,3 +131,32 @@ test("an admitted ticket holds its slot until its agent runs or the reservation 
   instance.release("tuc-2");
   assert.deepEqual(await instance.admit(ticket("TUC-3"), paseo, max(1)), { ok: true });
 });
+
+test("a ticket that has waited two hours goes ahead of project balance and priority", async () => {
+  const TWO_HOURS = 2 * 60 * 60_000;
+  // TUC-1 is low priority in erp, which already has an agent working; TUC-2 is urgent in web,
+  // which has none: without aging TUC-2 wins every free slot.
+  const old = (waited: number) => ticket("TUC-1", { priority: 4, waitingSince: -waited });
+  const urgent = ticket("TUC-2", { projectId: "web", priority: 1 });
+  // The wait a queued thread remembers across a reload.
+  const { instance: almost } = scheduler([{ issueId: "r1", projectId: "erp" }]);
+  almost.note([old(TWO_HOURS - 60_000), urgent]);
+  assert.deepEqual(await almost.admit(urgent, paseo, max(2)), { ok: true }, "a minute short: balance and priority decide");
+  const { instance: aged } = scheduler([{ issueId: "r1", projectId: "erp" }]);
+  aged.note([old(TWO_HOURS), urgent]);
+  assert.equal((await aged.admit(urgent, paseo, max(2))).ok, false);
+  assert.deepEqual(await aged.admit(old(TWO_HOURS), paseo, max(2)), { ok: true });
+
+  // The scheduler's own count, for a ticket that keeps asking while every slot is taken.
+  const running = [{ issueId: "r1", projectId: "erp" }];
+  const { instance, advance } = scheduler(running);
+  const asking = ticket("TUC-1", { priority: 4 });
+  for (let minute = 0; minute <= TWO_HOURS / 60_000; minute++) {
+    assert.equal((await instance.admit(asking, paseo, max(1))).ok, false);
+    advance(60_000);
+  }
+  running.length = 0;
+  instance.note([urgent]);
+  assert.equal((await instance.admit(urgent, paseo, max(1))).ok, false);
+  assert.deepEqual(await instance.admit(asking, paseo, max(1)), { ok: true });
+});

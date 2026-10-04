@@ -1184,7 +1184,9 @@ again.
 **Approve, implement later.** The plan review also offers **Approve, implement later**. The
 plan is saved as the plan document, the planning agent is closed (no Resume offer), and the
 ticket goes back to Todo with `plan-ready`. Reply in the panel, assign Paseo again or add the
-trigger label to start the implementing agent. Like **Approve & split**, it is journaled first
+trigger label to start the implementing agent. A reply starts it through the usual line (see
+*Who starts next*): while no slot is free, while the ticket is held, or while you are away for an
+attended ticket, the thread waits and says why. Like **Approve & split**, it is journaled first
 (see **Decision journal**): if a step fails, the panel answers `Approved — being applied:
 <reason>. Retried every minute until it goes through.` and the rest follows on its own, without a
 second set of sub-issues, follow-up tickets or agents.
@@ -1229,12 +1231,18 @@ local daemon itself (only a loopback, password-free daemon), so replies sent whi
 reloading are picked up by the minute sweep. Plannotator chat rows in Paseo need a hook's
 connection and are skipped until one arrives; Linear still gets the review.
 
-**Waiting their turn.** A ticket blocked by unfinished tickets, or started while *max agents*
-(Paseo Agents menu bar app's Control panel → Auto-dispatch, up to 50; 0 means no limit)
-are already working, waits. A labelled ticket keeps its label; a delegated one says why in its
-panel. The minute sweep starts it once it is admitted, however long it waited. A delegated ticket
-whose thread was ended, or which was closed meanwhile, starts nothing; one that already has an
-agent (from its label, say) is linked to it; a failed start is reported in the panel once.
+**Waiting their turn.** A ticket blocked by unfinished tickets, held with `paseo-hold`, or started
+while *max agents* (Paseo Agents menu bar app's Control panel → Auto-dispatch, up to 50; 0 means no
+limit) are already working, waits. A held ticket never starts by any path (label, assignment,
+group, project, Resume, a reply after *Approve, implement later*, a pull request's successor, a
+restart) until you remove the label. A labelled ticket keeps its label; a delegated one says why
+in its panel. The minute sweep starts it once it is admitted, however long it waited. A delegated
+ticket whose thread was ended, or which was closed meanwhile, starts nothing; one that already has
+an agent (from its label, say) is linked to it; a failed start is reported in the panel once.
+Before a waiting thread asks for a slot, the sweep checks who the ticket is assigned to: once a
+read showed it assigned to Paseo, a ticket unassigned from Paseo meanwhile leaves the queue
+without starting, says so in its panel and takes no place in the line. A thread opened by an
+@mention on a ticket never assigned to Paseo waits on.
 Queued threads also reconcile bounded public agent history by the exact Linear session ID.
 An empty thread whose agent already retired is linked back for accounting and removed from the
 admission queue; this neither restarts the agent nor declares the ticket complete. An undelivered
@@ -1262,25 +1270,33 @@ label; after a reload its labels count as seen at the first pass. A removal read
 labels first (about 500 points on the owner's key), so a reload that dropped a burst of labels at
 once cost about 40k points on 2026-10-09; the 20-minute memory avoids that.
 
-**Who starts next.** Every way a ticket starts (label, assignment, group, project) waits in one
-line. While slots under *max agents* are short, a free slot goes to:
+**Who starts next.** Every way a ticket starts (label, assignment, group, project, Resume, a reply
+after *Approve, implement later*) waits in one line. While slots under *max agents* are short, a
+free slot goes to:
 
 0. a queue blocker first (a ticket titled `Queue blocker: …`, opened by the merge queue's alert,
    see *Auto-dispatch*): while it waits, every stack's queue run waits with it, so it takes the next
-   free slot ahead of every other ticket, whatever its project's load or the night order. It still
-   waits for a free slot: a full *max agents* or memory lease holds it like any ticket;
+   free slot ahead of every other ticket, whatever its project's load, its wait or the night order.
+   It still waits for a free slot: a full *max agents* or memory lease holds it like any ticket;
 1. while you are away, the night order first: a ticket whose approved plan implements on the cheap
    model tier, then one on the standard tier, then everything else — a strong implementation, a
    ticket whose tier the plugin does not know before it starts, and one that still plans (see
    *Model tiers* and *Present and away*). The class only orders the line: nothing waits because of
    it, so with nothing cheaper waiting a slot goes to the rest;
-2. the project with the fewest agents working, so one project gets every slot while nothing
+2. then a ticket that has waited 2 hours or more, ahead of everything below; among those, the ones
+   that may need you first, then the longest wait. Two hours is several agent runs: a ticket that
+   old has lost a free slot to the rules below more than once, so it goes next instead of waiting
+   on (an approved, unblocked ticket once waited 5 hours while later ones started). A waiting
+   thread's time counts from when it queued, also across plugin reloads; other tickets count from
+   their first ask after a reload. The queue blocker and, while you are away, the night order still
+   come first;
+3. the project with the fewest agents working, so one project gets every slot while nothing
    else waits, and a ticket of another project gets the next free slot;
-3. then tickets that may need you (see *Present and away*), so the time you are around is used
+4. then tickets that may need you (see *Present and away*), so the time you are around is used
    for them;
-4. then the higher priority (Urgent first, no priority last);
-5. then the ticket that unblocks the most open tickets;
-6. then the oldest ticket.
+5. then the higher priority (Urgent first, no priority last);
+6. then the ticket that unblocks the most open tickets;
+7. then the oldest ticket.
 
 The count is of agents that work: one the daemon still lists as running although its OMP process
 is gone (a ghost, see **Ghost agents**) holds no slot. An admitted ticket keeps its slot for 3
@@ -1301,9 +1317,11 @@ away, only the implementation of a ticket that may need you during the run waits
 `paseo-attended` (a planner run marks these, and you can add or remove the label yourself) and has
 an approved plan (`plan-ready`). Its plan always goes to you (the risk policy never approves an
 attended ticket), so an attended ticket you approve
-while away starts once you are present again. Waiting tickets keep their place and start within a
-few minutes of you being present again; agents already working continue. A ticket that asks you
-something anyway stops in Needs input and frees its slot.
+while away starts once you are present again. This holds for every path: a sub-issue its group
+handed out, a Resume and a reply after *Approve, implement later* wait the same way. Waiting
+tickets keep their place and start within a few minutes of you being present again; agents
+already working continue. A ticket that asks you something anyway stops in Needs input and frees
+its slot.
 
 You switch with the Present/Away toggle of the Paseo Agents menu bar app, or with a schedule
 (off by default; host-local times such as away 22:00–07:00). A toggle holds until the
@@ -1374,9 +1392,11 @@ to it, hands the whole group to Paseo instead of starting an agent on the parent
 
 - Every open sub-issue that is unassigned or assigned to you, and not handed to Paseo yet, is
   assigned to Paseo, lowest number first. Each gets its own thread and agent and goes through
-  the rules above: it starts once its blockers are finished and a slot under *max agents* is free.
-  Blocking relations are the only ordering; sub-issues that do not block each other run side by
-  side. A sub-issue that has sub-issues of its own becomes a group too.
+  the rules above: it starts once its blockers are finished and a slot under *max agents* is free,
+  never while it carries `paseo-hold`, and, when it carries `paseo-attended` with an approved
+  plan, only while you are present. Blocking relations are the only ordering; sub-issues that do
+  not block each other run side by side. A sub-issue that has sub-issues of its own becomes a
+  group too.
 - Sub-issues assigned to someone else are not taken but waited for. Your [manual
   tasks](#manual-tasks) and "Needs you" sub-issues are neither taken nor waited for.
 - A parent that is itself blocked hands out nothing until its blockers are finished. Once the
@@ -2289,7 +2309,9 @@ offers **Resume with a new agent**. Rate/usage limits follow the durable schedul
 Archiving alone never starts one: for an open ticket without another agent, the panel offers
 **Resume with a new agent**.
 Assigning Paseo again, @mentioning it or re-adding the label
-also resumes. The new agent continues on the same branch, reusing the old worktree while it
+also resumes. The automatic retry and the Resume reply wait in the usual line (see *Who starts
+next*) and say why in the panel while they wait; the old agent stays until its successor starts.
+The new agent continues on the same branch, reusing the old worktree while it
 exists so uncommitted work survives. It starts with a handover of the previous agent's reports,
 and the old agent is archived. The ticket's links, its pull request among them, stay on the
 record, so the pull request watch keeps following them; only "Open in Paseo" moves to the new
@@ -2903,11 +2925,13 @@ No tokens, query bodies or ticket text appear in the report.
   `agentSession` lookups per request (`sessionStatuses`, about 2 points each), and the first
   thread that needs its ticket reads, for every later thread, everything `starter.admission`
   decides on (state, project, labels, priority, blockers with their pull requests, and what the
-  ticket blocks) in one `admissionStates` request per 50 tickets. Admission then reads nothing
+  ticket blocks) and who the ticket is assigned to (the unassigned check, see *Waiting their turn*)
+  in one `admissionStates` request per 50 tickets. Admission then reads nothing
   itself. Until 2026-10-09 it read each waiting ticket alone (498 points): with about 50 waiting
   tickets, `session-sweep.queued threads/issueState` cost 1,286–2,771 requests and 0.64–1.38M
   points an hour on server087. A read-only probe on the 50 live waiting tickets measured the batch
-  at 502 points, so a pass now costs about one fiftieth. Several threads of one ticket share its
+  at 502 points (before the assignee field was added; not measured since), so a pass now costs
+  about one fiftieth. Several threads of one ticket share its
   entry. A session Linear no longer has makes Linear refuse the whole batch; its alias is dropped,
   the rest are read again, and that thread is read alone as before. A ticket the batch does not
   return is read alone, and a failed batch fails each thread's check as its own read did. The

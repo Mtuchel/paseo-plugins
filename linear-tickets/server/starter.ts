@@ -10,6 +10,7 @@ import type { Handover } from "./handover";
 import type { Focus } from "./focus";
 import type { ActivationResume } from "./activation";
 import { SetupError, safeBranchName, type Launcher, type ResumeTarget } from "./launch";
+import { dispatchLabels } from "./dispatch";
 import type { AdmissionState, LinearService } from "./linear";
 import { findProject, readBranches } from "./projects";
 import { advisorNote, hasLabel, PLAN_POLICY_ENV, PLAN_POLICY_LABEL, PLAN_READY_LABEL, PLAN_REQUIRED_NOTE, PLAN_SECTIONS_NOTE, PLAN_SLICING_NOTE, planPolicy, SAFE_MODES, type PlanPolicy } from "./plan-policy";
@@ -286,22 +287,28 @@ export class TicketStarter {
     });
   }
 
-  // Whether the ticket may start now: it is in focus (while focus mode is on), its blockers are
-  // finished, and the scheduler gives it a slot (none while the owner is away for an approved plan
-  // that may need them). `read`: the ticket's state the caller read in this same pass (the queue's
-  // batched read); without it, read fresh.
-  async admission(issueId: string, paseo: PaseoApi, settings: PluginSettings, read?: AdmissionState): Promise<Admission> {
+  // Whether the ticket may start now: it is in focus (while focus mode is on), it is not held, its
+  // blockers are finished, and the scheduler gives it a slot (none while the owner is away for an
+  // approved plan that may need them). Every start path asks here (label, assignment, a group's
+  // sub-issue, project, Resume, a reply after "implement later", a queued thread), so a hold and the
+  // owner being away apply to all of them alike. `read`: the ticket's state the caller read in this
+  // same pass (the queue's batched read); without it, read fresh. `waitingSince` (ms): when the
+  // ticket started waiting, where the caller remembers it across reloads (a queued thread).
+  async admission(issueId: string, paseo: PaseoApi, settings: PluginSettings, read?: AdmissionState, waitingSince?: number): Promise<Admission> {
     if (await this.deps.deletions?.blocked(issueId)) return { ok: false, reason: "This ticket is paused for deletion." };
     const unfocused = await this.deps.focus?.admits(issueId, paseo);
     if (unfocused) return { ok: false, reason: unfocused };
     const state = read ?? await this.deps.linear.issueState(issueId);
+    // Held (README, "Projects"): never started, by any path, until the owner removes the label.
+    const hold = dispatchLabels(settings.dispatch.label).hold;
+    if (hasLabel(state.labels, hold.toLowerCase())) return { ok: false, reason: `Held: it starts once you remove the "${hold}" label.` };
     if (state.blockedBy.length) return { ok: false, reason: `Waiting for ${state.blockedBy.join(", ")} to finish.` };
     const labels = state.labels.map((item) => item.name);
     const attended = needsOwner(labels, settings.dispatch.label);
     // The night order's tier comes from what is already here (README, "Who starts next"): the
     // ticket's labels and its recorded tier, never from reading its plan document.
     const night = nightInput(labels, (await this.deps.tiers?.get(issueId)) ?? null);
-    return this.scheduler.admit({ issueId, identifier: state.identifier, projectId: state.projectId, priority: state.priority, unblocks: state.unblocks, createdAt: state.createdAt, attended, night, queueBlocker: state.queueBlocker === true }, paseo, this.capacity.limit(settings.dispatch.maxRunning));
+    return this.scheduler.admit({ issueId, identifier: state.identifier, projectId: state.projectId, priority: state.priority, unblocks: state.unblocks, createdAt: state.createdAt, attended, night, queueBlocker: state.queueBlocker === true, waitingSince }, paseo, this.capacity.limit(settings.dispatch.maxRunning));
   }
 
   // `resumeOnly`: continue the recorded branch and worktree or throw ResumeUnavailableError, never

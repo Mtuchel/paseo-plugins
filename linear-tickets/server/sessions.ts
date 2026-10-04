@@ -154,9 +154,20 @@ export type SessionLink = {
   // Waiting for blockers or an agent slot, or for another start of its ticket to finish; the
   // sweep starts it when admitted, or links it to the agent that start made.
   queued?: boolean;
+  // When the thread started waiting, kept by the store while `queued` holds (see SessionStore.patch),
+  // so its age in the line (README, "Who starts next") survives a reload.
+  queuedAt?: string;
+  // The ticket was assigned to Paseo at a read while the thread waited: from then on, unassigning
+  // it ends the wait (README, "Waiting their turn"). A thread opened by an @mention on a ticket
+  // never assigned to Paseo has no mark and waits on.
+  assigned?: boolean;
+  // The stopped agent a queued Resume or "implement later" reply replaces: archived once its
+  // successor starts, like a direct resume; never taken for the ticket's running agent meanwhile.
+  replaces?: string;
   // The actual last process, route or admission blocker; absent after the queue is resolved.
   queueReason?: string;
-  // An owner-decided parked plan requests a new run even though this session has retired agents.
+  // A new run is requested even though this session has retired agents: an owner-decided parked
+  // plan, a Resume or an "implement later" reply that waits for admission.
   restartRequested?: boolean;
   // The comment a thread queued behind another start of its ticket came with, passed on to the
   // agent it is linked to (see startQueued).
@@ -196,6 +207,14 @@ export function supersededSessions(links: SessionLink[]): { link: SessionLink; c
     for (const link of group) if (link !== current && !link.closed && !(link.queued && link.pendingText) && link.createdAt < current.createdAt) result.push({ link, current });
   }
   return result;
+}
+
+// `queuedAt` follows `queued` (SessionLink): stamped when a thread starts waiting, kept while it
+// waits, dropped once it stops. A link stored as waiting keeps the stamp it carries (a reload).
+function queueStamp(before: SessionLink | null, link: SessionLink): SessionLink {
+  const { queuedAt, ...rest } = link;
+  const stamp = !link.queued ? undefined : (before?.queued ? before.queuedAt : undefined) ?? queuedAt ?? new Date().toISOString();
+  return stamp === undefined ? rest : { ...rest, queuedAt: stamp };
 }
 
 // sessionId → Paseo agent, persisted so a reload keeps every conversation connected.
@@ -243,20 +262,21 @@ export class SessionStore {
   // (activation-guard.ts) reads this so a heartbeat for an old root of this host is still
   // recognized as ticket work after its thread was closed.
   async agentTicket(agentId: string): Promise<{ issueId: string; identifier: string } | null> {
-    const links = Object.values(await this.load()).filter((link) => link.agentId === agentId);
+    const links = Object.values(await this.load()).filter((link) => link.agentId === agentId || link.replaces === agentId);
     const newest = links.sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     return newest ? { issueId: newest.issueId, identifier: newest.identifier } : null;
   }
 
   async put(link: SessionLink): Promise<void> {
-    (await this.load())[link.sessionId] = { ...link, handled: [...link.handled] };
+    const links = await this.load();
+    links[link.sessionId] = queueStamp(links[link.sessionId] ?? null, { ...link, handled: [...link.handled] });
     await this.persist();
   }
 
   async patch(sessionId: string, change: Partial<SessionLink>): Promise<void> {
     const links = await this.load();
     if (!links[sessionId]) return;
-    links[sessionId] = { ...links[sessionId], ...change };
+    links[sessionId] = queueStamp(links[sessionId], { ...links[sessionId], ...change });
     await this.persist();
   }
 
@@ -633,7 +653,8 @@ export class SessionRouter {
   }
 
   // Bounded public ticket history: a different Linear thread's retired root cannot settle this
-  // queue. A current root takes precedence, including one a newer thread started meanwhile.
+  // queue. A current root takes precedence, including one a newer thread started meanwhile. The
+  // stopped agent a queued Resume replaces (`replaces`) is never current: the thread waits to replace it.
   private async queuedOwners(link: SessionLink): Promise<{ current: PaseoAgent | null; previous: PaseoAgent | null }> {
     const candidates: PaseoAgent[] = [];
     let previous: PaseoAgent | null = null;
@@ -645,7 +666,7 @@ export class SessionRouter {
       for (const { agent } of page.entries) {
         if (agent.labels?.["linear.issueId"] !== link.issueId || agent.labels?.["paseo.parent-agent-id"]) continue;
         if (agent.labels?.["linear.sessionId"] === link.sessionId && (!previous || agent.createdAt > previous.createdAt)) previous = agent;
-        if (!agent.archivedAt && agent.status !== "closed" && !crashedProcess(agent)) candidates.push(agent);
+        if (agent.id !== link.replaces && !agent.archivedAt && agent.status !== "closed" && !crashedProcess(agent)) candidates.push(agent);
       }
       if (!page.pageInfo) throw new Error("The ticket's agent history could not be fully read.");
       if (!page.pageInfo.hasMore) break;
@@ -745,7 +766,7 @@ export class SessionRouter {
         await this.say(session.id, "thought", admission.reason);
         return;
       }
-      await this.startFor(link, false, true);
+      await this.startFor(link, false, { gateHeld: true });
       await this.closeSuperseded();
     } finally {
       gate.release();
@@ -771,22 +792,38 @@ export class SessionRouter {
 
   // A new agent for the thread's ticket. It runs in the ticket's turn (see exclusive), so a crash
   // recovery of the predecessor waits until the successor started and the predecessor is archived.
-  private startFor(link: SessionLink, fresh: boolean, gateHeld = false): Promise<void> {
+  // `gateHeld`: the caller holds the ticket's start gate. `admit`: ask admission first (see admitted).
+  private startFor(link: SessionLink, fresh: boolean, options: { gateHeld?: boolean; admit?: boolean } = {}): Promise<void> {
     return this.exclusive(link.issueId, async () => {
       if (await this.deps.deletions?.blocked(link.issueId)) return;
-      const gate = gateHeld ? null : this.deps.launcher.gate(link.issueId);
+      const gate = options.gateHeld ? null : this.deps.launcher.gate(link.issueId);
       try {
-        const wait = !gateHeld && !gate ? "a launch for this ticket is under way" : await this.processWait(link.issueId);
+        const wait = !options.gateHeld && !gate ? "a launch for this ticket is under way" : await this.processWait(link.issueId);
         if (wait) {
           if (!link.agentId) await this.deps.store.patch(link.sessionId, { queued: true, queueReason: wait });
           await this.say(link.sessionId, "thought", `Queued: ${wait}; this thread waits before starting another agent.`);
           return;
         }
+        if (options.admit && !await this.admitted(link)) return;
         await this.startNow(link, fresh);
       } finally {
         gate?.release();
       }
     });
+  }
+
+  // A Resume (the reply or the automatic one) and a reply after "implement later" start an agent
+  // like every other start: through admission (README, "Who starts next"), so the agent limit, the
+  // memory lease, a hold, blockers and the owner being away apply. Not admitted, the thread waits in
+  // the queue with the reason and says why; the stopped agent stays (`replaces`) until its successor
+  // starts. True when admitted.
+  private async admitted(link: SessionLink): Promise<boolean> {
+    const admission = await this.deps.starter.admission(link.issueId, this.paseo!, await this.deps.settings.read());
+    if (admission.ok) return true;
+    await this.deps.store.patch(link.sessionId, { agentId: null, replaces: link.agentId ?? link.replaces, questions: null, queued: true, queueReason: admission.reason, restartRequested: true, offer: null });
+    this.releaseQuestions(link);
+    await this.say(link.sessionId, "thought", admission.reason);
+    return false;
   }
 
   private async startNow(link: SessionLink, fresh: boolean): Promise<void> {
@@ -811,11 +848,12 @@ export class SessionRouter {
     await this.deps.linear.addLabel(link.issueId, running).catch(() => {});
     try {
       const started = await this.deps.starter.start(link.issueId, this.paseo!, settings, { labels: { "linear.sessionId": link.sessionId }, retryHint: "assign Paseo again", fresh, ...(link.pendingText ? { lead: link.pendingText } : {}) });
-      await this.deps.store.patch(link.sessionId, { agentId: started.agentId, offer: null, questions: null, queued: false, queueReason: undefined, restartRequested: undefined, pendingText: null });
+      await this.deps.store.patch(link.sessionId, { agentId: started.agentId, replaces: undefined, offer: null, questions: null, queued: false, queueReason: undefined, restartRequested: undefined, pendingText: null });
       this.releaseQuestions(link);
       // The stopped agent is closed only after the session points at its successor, so its
       // archive does not offer another resume. Its worktree stays for the new agent.
-      if (link.agentId && link.agentId !== started.agentId) await this.paseo!.agents.ref(link.agentId).archive().catch(() => {});
+      const previous = link.agentId ?? link.replaces;
+      if (previous && previous !== started.agentId) await this.paseo!.agents.ref(previous).archive().catch(() => {});
       const warnings = started.warnings.length ? `\n\nWarnings:\n${started.warnings.map((warning) => `- ${warning}`).join("\n")}` : "";
       const plan = started.plan === "required"
         ? started.untrusted ? " This ticket is not yours, so its plan waits for your approval." : " The agent plans first; a plan within your risk threshold is approved automatically, any other waits for you."
@@ -870,13 +908,14 @@ export class SessionRouter {
     });
     if (!link) return;
 
+    // Resume and "Approve, implement later" (any reply then starts the implementing agent) wait
+    // for admission like every other start.
     if (link.offer === "resume") {
-      if (body.toLowerCase() === RESUME || /resume/i.test(body)) { await this.startFor(link, false); return; }
+      if (body.toLowerCase() === RESUME || /resume/i.test(body)) { await this.startFor(link, false, { admit: true }); return; }
       await this.deps.store.patch(sessionId, { offer: null });
       if (body.toLowerCase() === LEAVE) { await this.say(sessionId, "response", "Left as it is. Assign Paseo again whenever you want it continued."); return; }
     }
-    // "Approve, implement later": any reply in this session starts the implementing agent.
-    if (link.offer === "later") { await this.startFor(link, false); return; }
+    if (link.offer === "later") { await this.startFor(link, false, { admit: true }); return; }
     if (link.group && link.closed) { await this.say(sessionId, "response", `Paseo no longer hands out ${link.identifier}'s sub-issues. Assign Paseo to it again to continue.`); return; }
     if (link.group && !link.review) {
       if (signal === "stop") {
@@ -1138,9 +1177,20 @@ export class SessionRouter {
             throw error;
           }
         }
-        await this.deps.store.patch(link.sessionId, { agentId: existing.id, queued: false, queueReason: undefined, restartRequested: undefined, pendingText: null, ...(link.offer === "resume" ? { offer: null } : {}) });
+        await this.deps.store.patch(link.sessionId, { agentId: existing.id, replaces: undefined, queued: false, queueReason: undefined, restartRequested: undefined, pendingText: null, ...(link.offer === "resume" ? { offer: null } : {}) });
         await this.linkToPaseo(link.sessionId, existing.id).catch(() => {});
         await this.say(link.sessionId, "thought", `Linked to the running agent “${existing.title ?? existing.id}”.${text ? " Your message was passed on." : ""}`);
+        return;
+      }
+      // A ticket unassigned from Paseo while its thread waited (TUC-402 waited 65 hours that way)
+      // leaves the queue before it asks for a slot, so it neither starts nor holds a place in the
+      // line. Only once a read showed it assigned (`assigned`): a thread opened by an @mention on a
+      // ticket never assigned to Paseo waits on. A read without the delegate decides nothing.
+      const appId = ticket.delegateId === undefined ? null : await this.deps.linear.appUserId();
+      if (appId && ticket.delegateId === appId && !link.assigned) await this.deps.store.patch(link.sessionId, { assigned: true });
+      if (appId && ticket.delegateId !== appId && link.assigned) {
+        await this.deps.store.patch(link.sessionId, { queued: false, queueReason: undefined, restartRequested: undefined });
+        await this.say(link.sessionId, "response", `Paseo was unassigned from ${link.identifier} while it waited, so no agent was started. Assign Paseo again to start one.`);
         return;
       }
       // A draining host forwards before admission; a full host must not strand the peer's work.
@@ -1154,7 +1204,8 @@ export class SessionRouter {
         await this.say(link.sessionId, "thought", `${link.identifier} is handled on ${routed.peer}${link.pendingText ? "; your message was passed on" : ""}.`);
         return;
       }
-      const admission = await this.deps.starter.admission(link.issueId, this.paseo!, await this.deps.settings.read(), ticket);
+      // A thread's wait counts from when it queued, across reloads (README, "Who starts next").
+      const admission = await this.deps.starter.admission(link.issueId, this.paseo!, await this.deps.settings.read(), ticket, link.queuedAt ? Date.parse(link.queuedAt) : undefined);
       if (!admission.ok) {
         if (link.queueReason !== admission.reason) await this.deps.store.patch(link.sessionId, { queueReason: admission.reason });
         return;
@@ -1166,7 +1217,7 @@ export class SessionRouter {
       return;
     }
     try {
-      await this.startFor(link, false, true);
+      await this.startFor(link, false, { gateHeld: true });
     } catch (error) {
       if (error instanceof RateLimitedError) throw error;
       if ((await this.deps.store.get(link.sessionId))?.agentId) {
@@ -1925,6 +1976,8 @@ export class SessionRouter {
   // its start gate: a start that ran first (a successor the pull request watch started) leaves a
   // live agent, which needs neither a retry nor a Resume offer (true). Another start still under
   // way may end without an agent, so the owner keeps the offer (false) and the hour is not used up.
+  // The retry starts through admission like every other start: not admitted, the thread queues and
+  // says why, and the retry is under way all the same (true: no Resume is offered).
   private readonly lastAutoResume = new Map<string, number>();
 
   async resumeNow(sessionId: string): Promise<boolean> {
@@ -1941,6 +1994,7 @@ export class SessionRouter {
         if (await this.processWait(link.issueId)) return false;
         if (await this.liveSuccessorFor(link.issueId, link.agentId ? [link.agentId] : [])) return true;
         this.lastAutoResume.set(link.issueId, Date.now());
+        if (!await this.admitted(link)) return true;
         await this.startNow(link, false);
         return true;
       } finally {

@@ -64,6 +64,7 @@ function routerHarness(pending: AgentPermissionRequest[], extra: Partial<Constru
         send: async (text: string) => { calls.push(`send ${id}: ${text}`); },
         respondToPermission: async ({ response }: { response: unknown }) => { calls.push(`respond ${JSON.stringify(response)}`); },
         timeline: { subscribe: (handler: (event: unknown) => void) => { feeds.push(handler); return () => {}; } },
+        archive: async () => { calls.push(`archive ${id}`); },
       }),
     },
   } as unknown as PaseoApi;
@@ -707,6 +708,88 @@ test("a parked plan's thread offers no resume when its agent is retired, and sta
   await h.cleanup();
 });
 
+test("a queued thread whose ticket was unassigned from Paseo or closed leaves the queue without asking for a slot", async () => {
+  const events: string[] = [];
+  const asked: string[] = [];
+  let admitted = false;
+  // TUC-1, TUC-3 and TUC-4 are assigned to Paseo when they queue; TUC-2's thread came from an
+  // @mention on a ticket never assigned to Paseo.
+  const delegates: Record<string, string | null> = { i1: APP, i2: null, i3: APP, i4: APP };
+  const closed = new Set<string>();
+  const h = routerHarness([], {
+    api: { activity: async (sessionId: string, content: { type: string; body?: string }) => { if (content.type !== "thought") events.push(`${sessionId} ${content.type}: ${content.body}`); }, openSessions: async () => [], activities: async () => [], sessionStatus: async () => "active", sessionStatuses: async () => new Map() } as never,
+    linear: {
+      viewerId: async () => OWNER, appUserId: async () => APP, addLabel: async () => {}, removeLabel: async () => {}, complete: async () => {},
+      admissionStates: async (ids: string[]) => new Map(ids.map((id) => [id, { id, statusType: closed.has(id) ? "completed" : "unstarted", status: closed.has(id) ? "Done" : "Todo", labels: [], blockedBy: [], delegateId: delegates[id] }])),
+    } as never,
+    starter: {
+      admission: async (id: string) => { asked.push(id); return admitted ? { ok: true as const } : { ok: false as const, reason: "Queued: 2 of 2 ticket agents are working. It starts when one finishes." }; },
+      start: async (id: string) => { events.push(`start ${id}`); return { agentId: `agent-${id}`, warnings: [], provider: "omp", target: "repo", resumed: false, untrusted: false, plan: null }; },
+    },
+  });
+  for (const n of [1, 2, 3, 4]) await h.store.put({ ...link, sessionId: `q${n}`, issueId: `i${n}`, identifier: `TUC-${n}`, agentId: null, queued: true });
+  await h.router.startQueued();
+  assert.deepEqual([events, asked], [[], ["i1", "i2", "i3", "i4"]], "every slot is taken");
+
+  // TUC-1 is unassigned from Paseo while it waits (TUC-402 waited 65 hours that way); TUC-4 is closed.
+  delegates.i1 = null;
+  closed.add("i4");
+  admitted = true;
+  asked.length = 0;
+  await h.router.startQueued();
+  assert.deepEqual(events, [
+    "q1 response: Paseo was unassigned from TUC-1 while it waited, so no agent was started. Assign Paseo again to start one.",
+    "start i2",
+    "start i3",
+    "q4 response: TUC-4 was moved to Done while it waited, so no agent was started. Assign Paseo again to start one.",
+  ]);
+  assert.deepEqual(asked, ["i2", "i3"], "a ticket that left the queue takes no place in the line");
+  assert.deepEqual([(await h.store.get("q1"))?.queued, (await h.store.get("q1"))?.agentId], [false, null]);
+  await h.cleanup();
+});
+
+test("a resume or an implement-later reply waits for admission like any start, says why, and starts once admitted", async () => {
+  let admitted = false;
+  const starts: string[] = [];
+  const harness = (listed: { id: string; title: string }[]) => {
+    const h = routerHarness([], {
+      api: { activity: async (sessionId: string, content: { type: string; body?: string }) => { h.calls.push(`${sessionId} ${content.type}:${content.body ?? ""}`); }, openSessions: async () => [], activities: async () => [], sessionStatus: async () => "active", sessionStatuses: async () => new Map() } as never,
+      linear: {
+        viewerId: async () => OWNER, appUserId: async () => APP, addLabel: async () => {}, removeLabel: async () => {}, complete: async () => {},
+        admissionStates: async (ids: string[]) => new Map(ids.map((id) => [id, { id, statusType: "unstarted", status: "Todo", labels: [], blockedBy: [], delegateId: APP }])),
+      } as never,
+      starter: {
+        admission: async () => (admitted ? { ok: true as const } : { ok: false as const, reason: "Queued: 2 of 2 ticket agents are working. It starts when one finishes." }),
+        start: async (id: string) => { starts.push(id); return { agentId: `agent-${id}`, warnings: [], provider: "omp", target: "repo", resumed: true, untrusted: false, plan: null }; },
+      },
+      processLiveness: async () => "absent",
+    }, listed);
+    return h;
+  };
+  // a1 failed; it is still listed (not archived) until its successor runs.
+  const resumed = harness([{ id: "a1", title: "TUC-1: stopped" }]);
+  await resumed.store.put(link);
+  assert.equal(await resumed.router.resumeNow("s1"), true, "a queued retry offers no Resume");
+  const later = harness([]);
+  await later.store.put({ ...link, agentId: "planner", offer: "later" });
+  await later.router.prompted("s1", { id: "p1", content: { body: "go ahead" } });
+  assert.deepEqual(starts, [], "every slot is taken");
+  for (const h of [resumed, later]) {
+    assert.ok(h.calls.includes("s1 thought:Queued: 2 of 2 ticket agents are working. It starts when one finishes."));
+    const queued = await h.store.get("s1");
+    assert.deepEqual([queued?.queued, queued?.agentId, queued?.offer, queued?.queueReason], [true, null, null, "Queued: 2 of 2 ticket agents are working. It starts when one finishes."]);
+  }
+
+  admitted = true;
+  await resumed.router.startQueued();
+  await later.router.startQueued();
+  assert.deepEqual(starts, ["i1", "i1"]);
+  assert.ok(resumed.calls.includes("archive a1"), "the stopped agent is closed once its successor runs, not taken for the ticket's running agent");
+  assert.ok(later.calls.includes("archive planner"));
+  assert.deepEqual([(await resumed.store.get("s1"))?.agentId, (await resumed.store.get("s1"))?.queued], ["agent-i1", false]);
+  for (const h of [resumed, later]) await h.cleanup();
+});
+
 test("a review decided or closed outside Linear is settled by the sweep", async () => {
   const recorded: unknown[] = [];
   const outcomes: Record<string, "open" | null | { approved: boolean; planContent: string }> = { "http://localhost:1": "open", "http://localhost:2": { approved: true, planContent: "# Plan" }, "http://localhost:3": null };
@@ -870,6 +953,48 @@ test("while the owner is away, only the implementation of an attended ticket wai
   ] as const) {
     const away = starterHarness({ ...state, labels: [...state.labels], blockedBy: [] }, 0, APP, true);
     assert.deepEqual(await away.starter.admission("i1", away.paseo, unlimited), { ok: true }, why);
+  }
+});
+
+test("a held ticket never starts, and a sub-issue its group handed out is held or waits for the owner like any ticket", async () => {
+  const unlimited = { ...settings, dispatch: { ...settings.dispatch, maxRunning: 0 } };
+  const HELD = 'Held: it starts once you remove the "paseo-hold" label.';
+  for (const away of [false, true]) {
+    const held = starterHarness({ creatorId: OWNER, labels: [{ id: "h", name: "paseo-hold" }], blockedBy: [] }, 0, APP, away);
+    assert.deepEqual(await held.starter.admission("i1", held.paseo, unlimited), { ok: false, reason: HELD }, away ? "away" : "present, no agent limit");
+  }
+  // The sub-issue's own thread opens when its group assigns it to Paseo, and asks admission.
+  for (const [labels, away, reason] of [
+    [[{ id: "h", name: "paseo-hold" }], false, HELD],
+    [[{ id: "a", name: "paseo-attended" }, { id: "r", name: "plan-ready" }], true, AWAY_REASON],
+  ] as const) {
+    const current = [...labels];
+    const sub = starterHarness({ creatorId: APP, labels: current, blockedBy: [] }, 0, APP, away);
+    const starts: string[] = [];
+    const h = routerHarness([], {
+      api: { activity: async (_s: string, content: { type: string; body?: string }) => { h.calls.push(`${content.type}:${content.body ?? ""}`); }, openSessions: async () => [], activities: async () => [], sessionStatus: async () => "active", sessionStatuses: async () => new Map() } as never,
+      linear: {
+        viewerId: async () => OWNER, appUserId: async () => APP, addLabel: async () => {}, removeLabel: async () => {}, complete: async () => {},
+        admissionStates: async (ids: string[]) => new Map(ids.map((id) => [id, { id, identifier: "TUC-2", status: "Todo", statusType: "unstarted", projectId: null, labels: current, blockedBy: [], priority: 0, createdAt: "", unblocks: 0, delegateId: APP }])),
+        issueGroup: async () => ({ id: "i2", identifier: "TUC-2", status: "Todo", statusType: "unstarted", delegateId: APP, finished: false, children: [] }),
+      } as never,
+      starter: {
+        admission: (issueId, paseo, settings, read, waitingSince) => sub.starter.admission(issueId, paseo, settings, read, waitingSince),
+        start: async (id: string) => { starts.push(id); return { agentId: "agent-new", warnings: [], provider: "omp", target: "repo", resumed: false, untrusted: false, plan: null }; },
+      },
+      processLiveness: async () => "absent",
+    });
+    await h.router.created({ id: "s2", creatorId: OWNER, issueId: "i2", issue: { identifier: "TUC-2" } });
+    await h.router.startQueued();
+    assert.deepEqual(starts, [], reason);
+    assert.ok(h.calls.includes(`thought:${reason}`));
+    assert.equal((await h.store.get("s2"))?.queued, true);
+    if (reason === HELD) {
+      current.length = 0;
+      await h.router.startQueued();
+      assert.deepEqual(starts, ["i2"], "removing the label releases it");
+    }
+    await h.cleanup();
   }
 });
 
