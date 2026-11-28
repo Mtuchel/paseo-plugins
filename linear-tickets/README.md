@@ -4550,10 +4550,13 @@ hold a ticket's running label without an agent, and, per host, the tickets witho
 next step ([Responsibility check](#responsibility-check)). Inside Mon-Fri 08:00-19:00 Berlin it comments
 on the document as the Paseo app, mentioning the owner, with the problems not delivered yet (at
 most 25 items plus counts per kind, never more than `NOTIFY_MAX_CHARS`). Each scheduled run also
-starts tuchel-platform's *Flaky quarantine* workflow (`gh workflow run flaky-quarantine.yml
---ref main`, TUC-614); a failed start is logged and never stops the digest. Raw log and error
-text never reaches Linear or the history: errors are reduced to categories, and each line names
-the local command that shows the details. The script's docstring describes one run in detail.
+starts tuchel-platform's *Flaky quarantine* and *Main security scan* workflows (`gh workflow run
+flaky-quarantine.yml --ref main`, `gh workflow run main-security-scan.yml --ref main`; TUC-614,
+TUC-3317: GitHub starts that repository's schedules only about every 5 hours, whatever their cron
+says, and the scan's window is 90 minutes); a failed start is logged and never stops the digest.
+Raw log and error text never reaches Linear or the history: errors are reduced to categories, and
+each line names the local command that shows the details. The script's docstring describes one run
+in detail.
 
 **Planning misses.** Right after Decision candidates the document shows, per Berlin ISO week,
 how many tickets carry each of the labels `missed-reach`, `missed-conflict` and `broke-rule`:

@@ -119,7 +119,7 @@ class FakeIO:
         self.published = []
         self.comments = []
         self.desktops = []
-        self.dispatches = 0
+        self.dispatches = []
         self.dispatch_error = None
         self.candidates = []
         self.candidates_error = None
@@ -139,10 +139,10 @@ class FakeIO:
                                                          "planning_smoke": {"ok": True, "smoke": None}}}
         self.responsibility_sources_data = {digest.HOST_NAME: {"ok": True, "check": None}}
 
-    def dispatch_quarantine(self):
-        self.dispatches += 1
-        if self.dispatch_error:
-            raise self.dispatch_error
+    def dispatch_workflow(self, workflow):
+        if workflow in (self.dispatch_error or ()):
+            raise subprocess.CalledProcessError(1, ["gh"])
+        self.dispatches.append(workflow)
 
     def repo_digest(self):
         if self.repo_error:
@@ -260,19 +260,25 @@ class RunCase(unittest.TestCase):
 
 
 class DigestRunTest(RunCase):
-    def test_scheduled_run_starts_quarantine_job_and_a_failed_start_never_stops_it(self):
-        self.io.repo_items = [deploy_item("batch-service")]
-        self.io.dispatch_error = subprocess.CalledProcessError(1, ["gh"])
+    def test_scheduled_run_starts_both_workflows(self):
         self.assertEqual(self.run_at(WED_10_05), 0)
-        self.assertEqual(self.io.dispatches, 1)
+        self.assertEqual(self.io.dispatches, ["flaky-quarantine.yml", "main-security-scan.yml"])
+
+    def test_a_failed_start_is_logged_and_does_not_skip_the_other_workflow(self):
+        self.io.repo_items = [deploy_item("batch-service")]
+        self.io.dispatch_error = ("flaky-quarantine.yml",)
+        self.assertEqual(self.run_at(WED_10_05), 0)
+        self.assertEqual(self.io.dispatches, ["main-security-scan.yml"])
         self.assertEqual(len(self.io.comments), 1)
         with open(digest.LOG) as f:
-            self.assertIn("flaky-quarantine.yml not dispatched", f.read())
+            log = f.read()
+        self.assertIn("flaky-quarantine.yml not dispatched", log)
+        self.assertIn("dispatched main-security-scan.yml", log)
 
-    def test_print_and_dry_run_do_not_start_quarantine_job(self):
+    def test_print_and_dry_run_do_not_start_the_workflows(self):
         self.run_at(WED_10_05, mode="print")
         self.run_at(WED_10_05, mode="dry-run")
-        self.assertEqual(self.io.dispatches, 0)
+        self.assertEqual(self.io.dispatches, [])
 
     def test_unchanged_run_posts_no_second_comment(self):
         self.io.repo_items = [deploy_item("batch-service")]

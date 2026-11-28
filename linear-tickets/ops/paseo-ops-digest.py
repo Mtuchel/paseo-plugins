@@ -47,9 +47,10 @@ on the Mac). Each run:
      is remembered in the state's `notifiedOnce` even when it cleared, so it is never announced
      a second time. When the app cannot post, a desktop notification says so once and the items
      stay pending.
-  6. (first, scheduled runs only) starts tuchel-platform's "Flaky quarantine" workflow on main
-     (TUC-614: GitHub starts that repository's schedules only about every 5 hours). A failed
-     start is logged and never stops the digest.
+  6. (first, scheduled runs only) starts two of tuchel-platform's workflows on main, "Flaky
+     quarantine" and "Main security scan" (TUC-614, TUC-3317: GitHub starts that repository's
+     schedules only about every 5 hours, whatever their cron says). A failed start is logged and
+     never stops the digest, and one failed start does not skip the other workflow.
 
 A source that cannot be read keeps its previous items ("not refreshed since"). Raw error and
 log text never reaches Linear: errors are reduced to categories, each line names the local
@@ -135,6 +136,10 @@ WORKTREE_TICKET = re.compile(r"/worktrees/[^/]+/[^/]*?\b([a-z][a-z0-9]+)-(\d+)-"
 REPO_SECTIONS = ("main", "queue", "drops", "pulls", "deploys")
 GITHUB_REPO = "tuchel-sohn/tuchel-platform"
 QUARANTINE_WORKFLOW = "flaky-quarantine.yml"
+SCAN_WORKFLOW = "main-security-scan.yml"
+# GitHub starts this repository's schedules only about every 5 hours, whatever the cron says, so
+# each scheduled digest run starts these itself (TUC-614, TUC-3317).
+DISPATCH_WORKFLOWS = (QUARANTINE_WORKFLOW, SCAN_WORKFLOW)
 HOST_UNITS = ("agents", "silent", "locks", "planners", "planner_recovery")
 CANDIDATES_MARKER = re.compile(r"^Marker: `decision-candidates (?:ERP|Agent tooling) \d{4}-W\d{2}(?: run \d+)?`", re.M)
 PROPOSAL = re.compile(r"^## Q-(\d+) — ", re.M)
@@ -2234,8 +2239,8 @@ class HostIO:
             metas.update(snapshot["metas"])
         return agents, metas
 
-    def dispatch_quarantine(self):
-        run_cmd(["gh", "workflow", "run", QUARANTINE_WORKFLOW, "--ref", "main", "-R", GITHUB_REPO])
+    def dispatch_workflow(self, workflow):
+        run_cmd(["gh", "workflow", "run", workflow, "--ref", "main", "-R", GITHUB_REPO])
 
     def error_line(self, agent_id):
         for snapshot in self.remotes():
@@ -2742,13 +2747,14 @@ def collect(io, now, started):
     return items, units, agent_notes, decisions, misses, usage, responsibility
 
 
-def dispatch_quarantine(io):
-    """Starts the hourly flaky-test quarantine job; a failure is only logged (TUC-614)."""
-    try:
-        io.dispatch_quarantine()
-        log(f"dispatched {QUARANTINE_WORKFLOW}")
-    except Exception as exc:
-        log(f"WARN {QUARANTINE_WORKFLOW} not dispatched ({error_category(exc)})")
+def dispatch_workflows(io):
+    """Starts the workflows GitHub schedules too rarely; a failed start is only logged."""
+    for workflow in DISPATCH_WORKFLOWS:
+        try:
+            io.dispatch_workflow(workflow)
+            log(f"dispatched {workflow}")
+        except Exception as exc:
+            log(f"WARN {workflow} not dispatched ({error_category(exc)})")
 
 
 def run(io, *, now, mode="publish", state_path=STATE, lock_path=LOCK, started=None, history_dir=DIR,
@@ -2769,7 +2775,7 @@ def run(io, *, now, mode="publish", state_path=STATE, lock_path=LOCK, started=No
     try:
         state = load_state(state_path)
         if mode == "publish":
-            dispatch_quarantine(io)
+            dispatch_workflows(io)
         items, units, agent_notes, decisions, misses, usage, responsibility = collect(io, now, started)
         failed = {u["unit"] for u in units if not u.get("ok")}
         merged, new_keys = merge_run(state, items, failed, now)
