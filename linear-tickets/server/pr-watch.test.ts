@@ -2543,6 +2543,59 @@ test("a crash that names a usage limit is never restarted and never counts: the 
   assert.ok(!(await h.poll()).some((call) => call.startsWith("reload") || call.startsWith("comment")), "left to the limit resume");
 });
 
+// An agent a provider or network error stopped (TUC-3590): in error while its process still runs.
+const PROVIDER = "500 The model produced an invalid tool call. Retry the request.";
+const PROVIDER_STOPPED = { status: "error", lastError: PROVIDER, pendingPermissions: [] };
+const PROVIDER_RESTARTED = { ...PROVIDER_STOPPED, status: "idle" };
+
+test("an agent a provider or network error stopped is restarted like a crashed one: at once, after its backoff with its nudge held back, then a successor", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const h = harness(t, { crash: true, autoResume: true });
+  h.paseo.succeed = startSuccessor;
+  h.records[0] = { ...h.records[0], branch: "mtuchel/tuc-1-fix" };
+  h.github.view = { ...READY, checks: [failing("PR code")] };
+  h.daemon.agent = PROVIDER_RESTARTED;
+  h.daemon.reloaded = PROVIDER_RESTARTED;
+  assert.ok((await h.poll()).some((call) => call.startsWith("prompt a1\n")), "a healthy agent is nudged");
+  h.daemon.agent = PROVIDER_STOPPED;
+  const restarted = await h.poll();
+  assert.deepEqual(restarted.filter((call) => !call.startsWith("prompt")), ["reload a1", `say thought The agent had crashed (${PROVIDER}); Paseo restarted it and asked it to resume and continue the step it was on.`]);
+  assert.match(promptOf(restarted) ?? "", /^Your previous run crashed \(`500 The model produced an invalid tool call\. Retry the request\.`\), and Paseo restarted you\./);
+  assert.equal(restarted.filter((call) => call.startsWith("prompt")).length, 1, "the nudge does not follow in the same poll");
+  assert.equal(JSON.parse(await h.crashFile()).a1.restarts, 1);
+
+  // During the backoff the nudge, claimed again on the same head, is neither sent nor restarts it.
+  h.daemon.agent = PROVIDER_STOPPED;
+  const waited = await h.poll();
+  assert.ok(!waited.includes("reload a1"), "the second restart waits for the backoff");
+  assert.ok(!waited.some((call) => call.startsWith("prompt")), "no plain message to the stopped agent");
+  h.scripts.now += 2 * MINUTE;
+  assert.equal((await h.poll()).filter((call) => call === "reload a1").length, 1, "one restart after the backoff");
+  assert.equal(JSON.parse(await h.crashFile()).a1.restarts, 2);
+  h.daemon.agent = PROVIDER_STOPPED;
+  h.scripts.now += 4 * MINUTE;
+  assert.ok((await h.poll()).includes("reload a1"), "the third restart after its backoff");
+  assert.equal(JSON.parse(await h.crashFile()).a1.restarts, 3);
+
+  h.daemon.agent = PROVIDER_STOPPED;
+  const succeeded = await h.poll();
+  assert.match(succeeded[0], /^succeed a1\nYour previous run crashed \(`500 The model/);
+  assert.equal(h.records[0].agentId, SUCCESSOR.id, "the record names the successor");
+});
+
+test("an agent a rate limit stopped, or a provider-stopped one on a ticket no longer started, is not restarted", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const limited = harness(t, { crash: true });
+  limited.github.view = { ...READY, checks: [failing("PR code")] };
+  limited.daemon.agent = { status: "error", lastError: "429 rate limit exceeded", pendingPermissions: [] };
+  assert.ok(!(await limited.poll()).some((call) => call.startsWith("reload") || call.startsWith("comment")), "a rate limit");
+  const done = harness(t, { crash: true });
+  done.records[0] = { ...done.records[0], links: {} };
+  done.linear.state = { status: "Done", statusType: "completed" };
+  done.daemon.agent = PROVIDER_STOPPED;
+  assert.deepEqual(await done.poll(), [], "not started");
+});
+
 test("a resume that did not go out after the restart is sent on a later poll, also after a plugin restart, and cleared only once sent", async (t) => {
   const h = harness(t, { crash: true });
   t.mock.method(console, "error", () => {});

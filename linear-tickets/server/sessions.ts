@@ -56,12 +56,28 @@ export const LEAVE = "leave";
 
 // A crashed agent: Paseo shows it in error and its provider process exited or is closed (OMP:
 // "OMP RPC process exited with code 1 …", "OMP RPC process is closed"). A message reaches nobody
-// until the agent is reloaded. An agent in error for another reason (a failed API call) still has
-// its process and takes messages.
+// until the agent is reloaded. An agent in error for another reason still has its process and
+// takes messages; one a provider or network error stopped (see providerStopped) does not work on
+// by itself either, so a recovery reloads it like a crashed one.
 const CLOSED_PROCESS = /\bprocess (exited|is closed)\b/i;
 
 export function crashedProcess(agent: { status?: string; lastError?: string | null }): string | null {
   return agent.status === "error" && agent.lastError && CLOSED_PROCESS.test(agent.lastError) ? agent.lastError : null;
+}
+
+// The errors the ops digest counts as "provider or network error" (agent_error_category in
+// ops/paseo-ops-digest.py; keep both in step). A rate limit is the limit resume's (see limitError).
+const PROVIDER_ERROR = /overloaded|\b5\d\d\b|api error|provider|ECONN|network|timed? ?out|socket/i;
+
+// An agent a provider or network error stopped while its process still runs (TUC-3590), else null.
+export function providerStopped(agent: { status?: string; lastError?: string | null }): string | null {
+  const error = agent.lastError;
+  return agent.status === "error" && error && !CLOSED_PROCESS.test(error) && !limitError(error) && PROVIDER_ERROR.test(error) ? error : null;
+}
+
+// An agent only a reload gets working again: crashed, or stopped by a provider or network error.
+export function stoppedAgent(agent: { status?: string; lastError?: string | null }): string | null {
+  return crashedProcess(agent) ?? providerStopped(agent);
 }
 
 // What a restarted agent is sent: the crash, the git state to check first, then the message it
@@ -1747,8 +1763,10 @@ export class SessionRouter {
   // the agent no longer exists or is archived; `unavailable`: Paseo is not connected, retry later.
   // `onDispatch` runs once the agent is known to take it, right before the message is sent.
   // A crashed agent (see crashedProcess) takes no message: `crashed`, unless `recovery` asks to
-  // reload it and send it the resume (see recover).
-  async prompt(agentId: string | null, text: string, onDispatch?: () => Promise<void>, recovery?: Recovery): Promise<PromptOutcome> {
+  // reload it and send it the resume (see recover). A recovering caller (`recovery` given, or null
+  // while its restart is held back) treats an agent a provider error stopped (see providerStopped)
+  // the same way; a plain caller (`recovery` undefined) sends it the message as before.
+  async prompt(agentId: string | null, text: string, onDispatch?: () => Promise<void>, recovery?: Recovery | null): Promise<PromptOutcome> {
     if (agentId === null) return "gone";
     if (!this.paseo) return "unavailable";
     const found = await this.agent(agentId);
@@ -1768,7 +1786,8 @@ export class SessionRouter {
           if (current.agent.pendingPermissions?.length) return "waiting";
           if (busy(current.agent)) return "busy";
           if (await this.processWait(issueId, [{ ...current.agent, id: agentId }])) return "busy";
-          if (crashedProcess(current.agent)) return recovery ? await this.recover(agentId, text, onDispatch, recovery) : "crashed";
+          const stopped = crashedProcess(current.agent) ?? (recovery !== undefined ? providerStopped(current.agent) : null);
+          if (stopped) return recovery ? await this.recover(agentId, text, onDispatch, recovery) : "crashed";
           await onDispatch?.();
           await current.handle.send(text);
           return "sent";
@@ -1779,27 +1798,29 @@ export class SessionRouter {
     }
     // Without a ticket identity a terminal OMP worker cannot safely be lazily resurrected.
     if (found.agent.provider === "omp" && (found.agent.status === "closed" || crashedProcess(found.agent))) return "busy";
-    if (crashedProcess(found.agent)) return "crashed";
+    if (crashedProcess(found.agent) || (recovery !== undefined && providerStopped(found.agent))) return "crashed";
     await onDispatch?.();
     await found.handle.send(text);
     return "sent";
   }
 
-  // The crashed process of an existing, unarchived agent (its last error), else null. The crash
-  // pass asks this for every running record each poll, so the shared live listing answers first:
-  // only an agent it shows crashed is read again (to judge its current state), and one it lacks is
-  // archived or deleted. A crash newer than that listing is seen on a later poll.
+  // The error of an existing, unarchived agent that only a reload gets working again (see
+  // stoppedAgent), else null. The crash pass asks this for every running record each poll, so the
+  // shared live listing answers first: only an agent it shows stopped is read again (to judge its
+  // current state), and one it lacks is archived or deleted. A stop newer than that listing is seen
+  // on a later poll.
   async crashed(agentId: string | null): Promise<string | null> {
     if (!this.paseo || agentId === null) return null;
     const listed = (await this.deps.agentDirectory.live()).find((agent) => agent.id === agentId);
-    if (!listed || !crashedProcess(listed)) return null;
+    if (!listed || !stoppedAgent(listed)) return null;
     const found = await this.agent(agentId);
-    return found ? crashedProcess(found.agent) : null;
+    return found ? stoppedAgent(found.agent) : null;
   }
 
-  // Reloads a crashed agent (as `paseo agent reload` does) and sends it the resume, in its ticket's
-  // turn: an earlier recovery or a successor start for the ticket has finished, so the agent is read
-  // and judged again first. A live, uncrashed agent of the same ticket is taking over (`busy`).
+  // Reloads a crashed or provider-stopped agent (see stoppedAgent; as `paseo agent reload` does)
+  // and sends it the resume, in its ticket's turn: an earlier recovery or a successor start for the
+  // ticket has finished, so the agent is read and judged again first. A live, working agent of the
+  // same ticket is taking over (`busy`).
   // `before` claims the attempt right before the reload; nothing after it throws: the reload
   // throwing or leaving the agent in error is `crashed`, a resume that does not go out `reloaded`.
   private async recover(agentId: string, text: string, onDispatch: (() => Promise<void>) | undefined, recovery: Recovery): Promise<PromptOutcome> {
@@ -1807,14 +1828,14 @@ export class SessionRouter {
     if (!found) return "gone";
     if (found.agent.pendingPermissions?.length) return "waiting";
     if (busy(found.agent)) return "busy";
-    const error = crashedProcess(found.agent);
+    const error = stoppedAgent(found.agent);
     if (!error) {
       await onDispatch?.();
       await found.handle.send(text);
       return "sent";
     }
     const agents = await issueAgents(this.paseo!, recovery.issueId);
-    if (agents.some((agent) => agent.id !== agentId && !agent.archivedAt && !agent.labels?.["paseo.parent-agent-id"] && agent.status !== "closed" && !crashedProcess(agent))) return "busy";
+    if (agents.some((agent) => agent.id !== agentId && !agent.archivedAt && !agent.labels?.["paseo.parent-agent-id"] && agent.status !== "closed" && !stoppedAgent(agent))) return "busy";
     const reload = await this.deps.reloader?.();
     if (!reload) return "unavailable";
     const resume = crashResume(error, text);

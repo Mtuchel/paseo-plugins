@@ -16,7 +16,7 @@ import { Handover, handoverPrompt, progressBody, type HandoverRecord } from "./h
 import { AuthenticationError, LinearApiError, LinearService, postGraphQL, type AdmissionState, type GroupChild, type IssueGroup, type IssueState } from "./linear";
 import { closeAnswered, NeedsYouIssues } from "./needs-you";
 import { PermissionReplies } from "./permission-replies";
-import { planSteps, SessionRouter, SessionStore, type SessionLink } from "./sessions";
+import { planSteps, providerStopped, SessionRouter, SessionStore, stoppedAgent, type SessionLink } from "./sessions";
 import { AgentDirectory } from "./agent-directory";
 import { DEFAULT_WORKTREE_SHARDS, DEFAULT_ACTIVATION, DEFAULT_BACKSTOP, DEFAULT_DISPATCH, DEFAULT_WRITEBACK, DEFAULT_WATCHDOG, DEFAULT_STEWARD, DEFAULT_DEPUTY, type PluginSettings } from "./settings";
 import { DEFAULT_AUTO_APPROVE } from "../shared/plan-risk";
@@ -1297,8 +1297,8 @@ const RESTARTED = { status: "idle", lastError: "OMP RPC process is closed", pend
 
 // The agent's snapshot is `state.agent`; the daemon's reload moves it to `after`, or throws it. The
 // reload finishes after every pending read: a recovery waiting for the ticket read the crash first.
-function crashed(after: unknown, options: Parameters<typeof harness>[0] = {}) {
-  const state: { agent: unknown } = { agent: CRASHED };
+function crashed(after: unknown, options: Parameters<typeof harness>[0] = {}, before: unknown = CRASHED) {
+  const state: { agent: unknown } = { agent: before };
   const reload = async () => {
     await setImmediatePromise();
     if (after instanceof Error) throw after;
@@ -1366,10 +1366,77 @@ test("a crashed agent is not reloaded while busy, while another live agent has i
 });
 
 test("an agent in error whose process still runs is sent the message as usual", async () => {
-  const h = harness({ snapshot: async () => ({ agent: { status: "error", lastError: "provider quota exceeded", pendingPermissions: [] } }), reload: async () => {} });
+  const h = harness({ snapshot: async () => ({ agent: { status: "error", lastError: "tool call failed", pendingPermissions: [] } }), reload: async () => {} });
   assert.equal(await h.router.prompt("agent-1", "fix it", async () => { h.calls.push("dispatch"); }, { issueId: "i1", before: async () => { h.calls.push("before"); } }), "sent");
   assert.deepEqual(h.calls, ["dispatch", "send agent-1: fix it"]);
   await h.cleanup();
+});
+
+// An agent a provider or network error stopped (TUC-3590): in error while its process still runs.
+const PROVIDER = "500 The model produced an invalid tool call. Retry the request.";
+const PROVIDER_STOPPED = { status: "error", lastError: PROVIDER, pendingPermissions: [] };
+const PROVIDER_RESTARTED = { ...PROVIDER_STOPPED, status: "idle" };
+
+test("providerStopped takes the provider and network errors the ops digest counts, not a rate limit, a crash or a tool error", () => {
+  for (const error of [PROVIDER, "OMP provider idle deadline exceeded", "read ECONNRESET", "socket hang up", "529 overloaded_error"]) {
+    assert.equal(providerStopped({ status: "error", lastError: error }), error, error);
+  }
+  const cases: [{ status?: string; lastError?: string | null }, string][] = [
+    [{ status: "error", lastError: "429 rate limit exceeded" }, "a rate limit"],
+    [{ status: "error", lastError: "OMP RPC process exited with code 1" }, "a crashed process"],
+    [{ status: "idle", lastError: PROVIDER }, "not in error"],
+    [{ status: "error", lastError: "tool call failed" }, "a tool error"],
+    [{ status: "error", lastError: null }, "no error"],
+  ];
+  for (const [agent, why] of cases) assert.equal(providerStopped(agent), null, why);
+  assert.equal(stoppedAgent(CRASHED), "OMP RPC process is closed");
+  assert.equal(stoppedAgent(PROVIDER_STOPPED), PROVIDER);
+  assert.equal(stoppedAgent({ status: "error", lastError: "tool call failed" }), null);
+});
+
+test("an agent a provider or network error stopped is reloaded and resumed by a recovery, waits while its restart is held back, and takes a plain message", async () => {
+  const h = crashed(PROVIDER_RESTARTED, {}, PROVIDER_STOPPED);
+  assert.equal(await h.router.prompt("agent-1", "fix it", async () => { h.calls.push("dispatch"); }, h.recovery), "restarted");
+  assert.deepEqual(h.calls.slice(0, 2), [`before ${PROVIDER}`, "reload agent-1"]);
+  assert.equal(h.calls.length, 3, "no dispatch: before claims the attempt");
+  assert.match(h.calls[2], /^send agent-1: Your previous run crashed \(`500 The model produced an invalid tool call\. Retry the request\.`\), and Paseo restarted you\./);
+  assert.ok(h.calls[2].endsWith("\n\nfix it"));
+  await h.cleanup();
+  // With the ticket identity on the agent's labels and without any.
+  for (const stopped of [PROVIDER_STOPPED, { ...PROVIDER_STOPPED, labels: { "linear.issueId": "i1" } }]) {
+    const why = "labels" in stopped ? "with a ticket" : "without a ticket";
+    const held = crashed(PROVIDER_RESTARTED, {}, stopped);
+    assert.equal(await held.router.prompt("agent-1", "fix it", async () => { held.calls.push("dispatch"); }, null), "crashed", `a recovery whose restart is held back, ${why}`);
+    assert.deepEqual(held.calls, [], why);
+    await held.cleanup();
+    const plain = crashed(PROVIDER_RESTARTED, {}, stopped);
+    assert.equal(await plain.router.prompt("agent-1", "fix it", async () => { plain.calls.push("dispatch"); }), "sent", `a plain message, ${why}`);
+    assert.deepEqual(plain.calls, ["dispatch", "send agent-1: fix it"], why);
+    await plain.cleanup();
+  }
+});
+
+test("a live sibling holds back the reload of a provider-stopped agent; a sibling a provider error stopped does not", async () => {
+  const sibling = { id: "agent-2", provider: "claude", labels: { "linear.issueId": "i1" } };
+  const cases: [ProcessAgent, string, string[]][] = [
+    [{ ...sibling, status: "running" }, "busy", []],
+    [{ ...sibling, status: "error", lastError: "socket hang up" }, "restarted", [`before ${PROVIDER}`, "reload agent-1"]],
+  ];
+  for (const [agent, expected, calls] of cases) {
+    const h = crashed(PROVIDER_RESTARTED, { agents: [agent] }, PROVIDER_STOPPED);
+    assert.equal(await h.router.prompt("agent-1", "fix it", undefined, h.recovery), expected, agent.status);
+    assert.deepEqual(h.calls.slice(0, 2), calls, agent.status);
+    await h.cleanup();
+  }
+});
+
+test("the crash pass sees an agent a provider error stopped, not one a rate limit stopped", async () => {
+  for (const [lastError, expected] of [[PROVIDER, PROVIDER], ["429 rate limit exceeded", null]] as const) {
+    const agent = { ...PROVIDER_STOPPED, lastError };
+    const h = crashed(PROVIDER_RESTARTED, { agents: [{ id: "agent-1", status: "error", lastError }] }, agent);
+    assert.equal(await h.router.crashed("agent-1"), expected);
+    await h.cleanup();
+  }
 });
 
 test("two recoveries of one ticket take turns: the second judges the agent again and never reloads it twice", async () => {

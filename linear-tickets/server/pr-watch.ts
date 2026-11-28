@@ -1412,18 +1412,18 @@ export class PullRequestWatch {
     return record.agentId === null ? undefined : this.crashes[record.agentId];
   }
 
-  // How a message's send recovers a crashed agent: right before the reload the agent is reserved,
-  // `claim` records the attempt, the restart is counted and holds the next one back until its
-  // backoff passed (see Crash), and the resume is kept until it went out. None while no restart
-  // will come (`Crash.successor`, `setup`, `limit` — see their comments) or while that backoff
-  // still runs (the crash pass restarts the agent when it is due): the send then comes to
-  // `crashed`, and the message waits.
+  // How a message's send recovers a crashed or provider-stopped agent: right before the reload the
+  // agent is reserved, `claim` records the attempt, the restart is counted and holds the next one
+  // back until its backoff passed (see Crash), and the resume is kept until it went out. Null while
+  // no restart will come (`Crash.successor`, `setup`, `limit` — see their comments) or while that
+  // backoff still runs (the crash pass restarts the agent when it is due): the send then comes to
+  // `crashed`, and the message waits (SessionRouter.prompt).
   // `unverified`: the ticket state the restart goes by could not be read just now (see crashPass).
   // `url`: the pull request the message is about (see Crash.resume), absent for ticket-wide ones.
-  private recovery(record: HandoverRecord, reserved: Set<string>, claim: () => Promise<void>, unverified?: KnownState, url?: string): Recovery | undefined {
+  private recovery(record: HandoverRecord, reserved: Set<string>, claim: () => Promise<void>, unverified?: KnownState, url?: string): Recovery | null {
     const agentId = record.agentId;
     const crash = this.crashOf(record);
-    if (agentId === null || crash?.successor || crash?.setup || crash?.limit || !this.restartDue(crash)) return undefined;
+    if (agentId === null || crash?.successor || crash?.setup || crash?.limit || !this.restartDue(crash)) return null;
     return {
       issueId: record.issueId,
       ...(unverified ? { unverified: { name: unverified.name, at: unverified.at } } : {}),

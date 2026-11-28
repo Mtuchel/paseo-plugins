@@ -2796,7 +2796,14 @@ TUC-1834). `paseo agent archive` on the command line answered `Agent not found` 
 and ghosts on 2026-10-09; the plugin's own connection archives them by id.
 
 **Crashed agents.** An agent whose provider process exited or closed (Paseo shows it in error,
-for example "OMP RPC process is closed") receives no message. Crash recovery runs in every
+for example "OMP RPC process is closed") receives no message. An agent a provider or network error
+stopped while its process still runs (in error with, for example, "500 The model produced an
+invalid tool call", "OMP provider idle deadline exceeded" or "socket hang up": the errors the ops
+digest counts as "provider or network error", `providerStopped` in `server/sessions.ts`) does not
+work on by itself either, and is handled exactly like a crashed one below (TUC-3590); a rate limit
+is not, it stays with the limit resume. A plain message (the owner's, a plan reply) still goes to
+such an agent as before; only the watch's nudges, fix and replacement requests wait for its
+restart. Crash recovery runs in every
 two-minute poll of the pull request watch, right after the watchdog and before any pull request
 work, whatever the background Linear budget says: background work being paused does not hold it
 back. It covers every crashed agent of a ticket with a running record, open pull request or not;
@@ -2817,7 +2824,8 @@ included). When no successor can start, the ticket goes back to In Progress with
 mentioning you, as a gone agent's message does. When the restart fails, the attempt still counts,
 and its backoff starts with the next one. A busy agent, an agent
 waiting for an answer, and an agent whose ticket has another live agent (for example a successor
-the automatic resume just started) are never restarted. A crashed agent the crash pass looked at
+the automatic resume just started; a sibling that crashed or a provider error stopped does not
+count) are never restarted. A crashed agent the crash pass looked at
 gets no nudge, merge queue fix request or replacement request in that poll, restarted or not: the
 ticket check and the backoff hold for those too. They still restart an agent that crashed
 after the crash pass ran, within the same schedule. A nudge, fix or replacement request for a
