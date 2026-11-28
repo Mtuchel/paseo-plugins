@@ -2968,7 +2968,7 @@ class PluginEvidenceTest(unittest.TestCase):
         }), {"agent-1": {"owner": False, "auto": True}, "agent-2": {"owner": True, "auto": False},
              "agent-3": {"owner": False, "auto": True}, "agent-4": NEITHER})
         for bad in ({"restarts": True}, {"restarts": float("nan")}, {"restarts": float("inf")}, {"restarts": -1},
-                    {"restarts": "2"}, {"escalated": None}, {"escalated": 1}, "garbage"):
+                    {"restarts": 10**400}, {"restarts": "2"}, {"escalated": None}, {"escalated": 1}, "garbage"):
             self.assertIsNone(digest.normalize_crashes({"agent-1": {}, "agent-2": bad}), bad)
         self.assertIsNone(digest.normalize_crashes({"a b": {}}))
         self.assertIsNone(digest.normalize_crashes({"x" * 257: {}}))
@@ -3037,6 +3037,24 @@ class PluginEvidenceTest(unittest.TestCase):
                     stack.enter_context(patch)
                 found = digest.HostIO(sync_repo=False, remotes=False).evidence()
         self.assertEqual((found["prWatch"], found["crashes"]), ({"": {"917": {"owner": True, "auto": False}}}, {"": None}))
+
+    def test_an_oversized_number_makes_its_source_unknown_without_aborting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "pr-watch.json", {digest.PULL_URL.format(917): pull_record(escalated=True)})
+            self.write(tmp, "crash-recovery.json", {"agent-1": {"restarts": 10**400}})
+            receiver = digest.HostIO(sync_repo=False)
+            receiver._targets = ["mirko@mac"]
+            receiver._remotes = [{"_host": "mirko@mac", "agents": [],
+                                  "limitResumes": {"pending": {"a": 10**400}, "started": []}}]
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(tmp):
+                    stack.enter_context(patch)
+                snapshot = digest.HostIO(sync_repo=False, remotes=False).snapshot()
+                found = receiver.evidence()
+        self.assertEqual(snapshot["pluginEvidence"]["prWatch"], {"917": {"owner": True, "auto": False}})
+        self.assertIsNone(snapshot["pluginEvidence"]["crashes"])
+        self.assertEqual(found["crashes"], {"": None, "mirko@mac": None})
+        self.assertIsNone(found["limitResumes"]["mirko@mac"])
 
     def test_one_run_reads_the_record_files_once(self):
         with tempfile.TemporaryDirectory() as tmp:

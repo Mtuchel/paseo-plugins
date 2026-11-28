@@ -4840,9 +4840,11 @@ bool}`. `prWatch` covers only tuchel-platform's pull requests in `pr-watch.json`
 record in `crash-recovery.json`. A component is `null` when its file is missing, unreadable or
 malformed (one bad record makes it `null`, never "nothing done"); `{}` means read and empty. No
 URL, text, head, command or other raw record leaves the host. The reader is strict: a host whose
-snapshot has no `pluginEvidence` (an older script), another `version`, or a component with any
-other key or row shape gives unknown for that host, never `false`. Missing producer files on a
-host stay unknown until its plugin writes them.
+snapshot has no `pluginEvidence` (an older script) or another `version` gives unknown for both
+components of that host, never `false`; a component with any other key, or a row without boolean
+`owner` and `auto`, gives unknown for that component alone. Extra row fields are dropped (the
+producer never writes them; the check below rejects them). Missing producer files on a host stay
+unknown until its plugin writes them.
 
 **History.** Every publishing run appends JSON lines, one `run` line and one line per item:
 

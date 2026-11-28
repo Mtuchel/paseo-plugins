@@ -311,8 +311,7 @@ def normalize_crashes(data):
         if not isinstance(agent_id, str) or not RECORD_ID.fullmatch(agent_id) or not isinstance(record, dict):
             return None
         escalated, restarts = record.get("escalated", False), record.get("restarts", 0)
-        if (type(escalated) is not bool or type(restarts) not in (int, float)
-                or not math.isfinite(restarts) or restarts < 0):
+        if type(escalated) is not bool or not _num(restarts) or restarts < 0:
             return None
         rows[agent_id] = {"owner": escalated, "auto": restarts > 0}
     return rows
@@ -347,7 +346,7 @@ def parse_resume_snapshot(data):
     store unreadable there) or malformed."""
     if not isinstance(data, dict) or not isinstance(data.get("pending"), dict) or not isinstance(data.get("started"), list):
         return None
-    if not all(isinstance(agent_id, str) and type(at) in (int, float) and math.isfinite(at)
+    if not all(isinstance(agent_id, str) and _num(at)
                for agent_id, at in data["pending"].items()):
         return None
     if not all(isinstance(agent_id, str) for agent_id in data["started"]):
