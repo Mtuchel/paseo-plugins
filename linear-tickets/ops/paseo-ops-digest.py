@@ -208,6 +208,8 @@ def agent_error_category(line):
         return "no message"
     if re.search(r"\b429\b|rate.?limit|usage limit", text, re.I):
         return "rate limit"
+    # The same regex picks the agents the plugin restarts (providerStopped in server/sessions.ts):
+    # keep both in step.
     if re.search(r"overloaded|\b5\d\d\b|api error|provider|ECONN|network|timed? ?out|socket", text, re.I):
         return "provider or network error"
     if re.search(r"\btool\b", text, re.I):
