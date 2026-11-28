@@ -259,7 +259,8 @@ export default function contribute(server: PluginServerContext) {
     ticketState: async (issueId) => { const state = await linear.issueState(issueId).catch(() => null); return state ? { statusType: state.statusType } : null; },
     watchdog: { history: (issueId, now) => watchdogStore.history(issueId, now), transferred: (issueId, identifier) => watchdogStore.transferred(issueId, identifier) },
     handover: { resumeSnapshot: (issueId) => handover.resumeSnapshot(issueId) } });
-  const intake = new ActivationIntake({ settings, paseo: () => attachedPaseo, linear: () => linear, starter: () => starter, launcher: () => launcher, sessions: () => sessions, sessionFor: (agentId) => sessions.sessionFor(agentId), host: hostName, watchdog: watchdogStore, replies });
+  const intake = new ActivationIntake({ settings, paseo: () => attachedPaseo, linear: () => linear, starter: () => starter, launcher: () => launcher, sessions: () => sessions, sessionFor: (agentId) => sessions.sessionFor(agentId), host: hostName, watchdog: watchdogStore, replies,
+    forward: (envelope) => drain.forward(envelope), parked: waitingPlans });
   activationGuard = async (issueId) => {
     const { mode, peer } = (await settings.read()).activation;
     // A guard that cannot read its own state refuses: it starts nothing on a guess, and the

@@ -7,7 +7,7 @@ import type { LinearService } from "./linear";
 import { PermissionReplies, type DeliveryOrigin, type DeliveryResult } from "./permission-replies";
 import { LIVE_AGENT } from "./process-liveness";
 import { deliverToAgent } from "./relay";
-import { ResumeUnavailableError, type TicketStarter, type Started } from "./starter";
+import { ResumeUnavailableError, WAITING_PLAN_REASON, type TicketStarter, type Started } from "./starter";
 import { RepairBusyError } from "./repair-exclusion";
 import type { Settings } from "./settings";
 import type { SessionRouter } from "./sessions";
@@ -96,6 +96,11 @@ export type IntakeDeps = {
   // (watchdog.ts, WatchdogStore.adopt); throws when it cannot be saved.
   watchdog?: Pick<WatchdogStore, "adopt">;
   sessionFor?: (agentId: string) => Promise<{ closed?: boolean } | null>;
+  // A draining host hands its queued activations on to the peer (drain.ts, DrainRouter.forward)
+  // instead of keeping them here; a ticket whose plan is parked on this host waits for the owner's
+  // decision first, because the peer knows nothing of that plan.
+  forward?: (envelope: ActivationEnvelope) => Promise<ActivationTake>;
+  parked?: { has(issueId: string): Promise<boolean> };
   // The checked answer path (permission-replies.ts). Production passes the plugin's one shared
   // instance; without one this intake keeps its own host-local, unchecked one (see the
   // constructor), so a test harness never reaches a live Paseo through it.
@@ -587,7 +592,21 @@ export class ActivationIntake implements ActivationSink {
     }
     const settings = await this.deps.settings.read();
     if (settings.activation.mode === "remote") {
-      await this.settle(envelope.id, "pending", "This host is draining; nothing starts here.", this.minutesToWait(entry.attempts));
+      // An activation queued here before this host started draining goes on to the peer under its
+      // own id; once the router's durable outbox has it, it is done here. Null: an agent this host
+      // keeps still owns the ticket, so it waits like any draining work.
+      let note = "This host is draining; nothing starts here.";
+      try {
+        if (await this.deps.parked?.has(envelope.issueId)) note = WAITING_PLAN_REASON;
+        else {
+          const taken = await this.deps.forward?.(envelope) ?? null;
+          if (taken) {
+            await this.settle(envelope.id, "done", "peer" in taken ? `Forwarded to ${taken.peer}.` : `Queued for the other host: ${taken.held}.`);
+            return reload();
+          }
+        }
+      } catch (error) { note = `This host is draining; handing the activation on failed: ${reason(error)}`; }
+      await this.settle(envelope.id, "pending", note, this.minutesToWait(entry.attempts));
       return reload();
     }
     const gate = this.deps.launcher?.()?.gate(envelope.issueId) ?? null;

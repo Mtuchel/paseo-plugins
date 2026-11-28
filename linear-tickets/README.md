@@ -781,6 +781,14 @@ agent twice, and a delivery Paseo does not confirm is reported unconfirmed, neve
 Delivering a message never changes the agents a host keeps.
 Pending source activations are never evicted.
 
+A destination can itself be drained later. The activations its intake still holds -- pending on
+blockers or a free slot, or a queued handoff -- are then handed on to its new peer by the next
+retry, under their original ids and with their original text, resume snapshot and watchdog
+history, so the new destination deduplicates them like any forward. Once its forwarding queue
+holds one, it is done on the draining host (`Forwarded to <peer>.`). A ticket one of the draining
+host's kept agents still owns stays, as does a ticket whose plan is parked there: it waits for
+your decision in that host's Plannotator and goes on after it.
+
 
 **In the panel.**
 - The agent's commands and file edits show up while it works, merged at most every 15 seconds.

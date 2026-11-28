@@ -918,6 +918,49 @@ test("a queued activation never crosses during a sweep before claims are acknowl
   assert.equal(calls.filter((call) => call.url.endsWith("/activation")).length, 1);
 });
 
+test("activations queued before this host started draining go on to the peer under their own id; a plan parked here waits for its decision", async (t) => {
+  const home = await withHome(t);
+  const daemon = fakeDaemon([]);
+  let activation: ActivationSettings = { mode: "local", peer: MAC };
+  let now = Date.parse("2026-01-01T00:00:00Z");
+  const { request, calls } = fakeRequest();
+  const drain = drainFor(home, daemon, { request });
+  const parked = new Set(["i8"]);
+  let starts = 0;
+  const intake = new ActivationIntake({
+    settings: { read: async () => settingsFor(activation) }, home, host: "server087", log: () => {}, now: () => now,
+    paseo: () => daemon.paseo,
+    linear: () => ({ comment: async () => {}, addLabel: async () => {}, removeLabel: async () => {} }),
+    launcher: () => ({ gate: () => ({ release: () => {} }) }),
+    starter: () => ({
+      admission: async () => ({ ok: false as const, reason: "Waiting for TUC-1." }),
+      start: async () => { starts += 1; return { agentId: "agent-1", warnings: [], provider: "claude/opus", target: "App", resumed: false, untrusted: false, plan: null }; },
+    }),
+    forward: (envelope) => drain.forward(envelope),
+    parked: { has: async (issueId) => parked.has(issueId) },
+  });
+  await intake.applyClaims({ host: "mac", seed: "seed-1", revision: 1, claims: [] });
+  for (const n of [7, 8]) await intake.accept({ id: `session:s${n}`, kind: "session", issueId: `i${n}`, identifier: `TUC-${n}`, sessionId: `s${n}`, text: `Do thing ${n}.`, host: "mac", requestedAt: "2026-01-01T00:00:00Z" });
+  await intake.idle();
+  assert.equal((await intake.status()).pending, 2, "both wait for admission while this host is a destination");
+
+  activation = { mode: "remote", peer: PEER };
+  now += 60 * 60 * 1000;
+  await intake.retry();
+  const forwarded = () => calls.filter((call) => call.url === `${PEER}/activation`).map((call) => call.body as ActivationEnvelope);
+  assert.deepEqual(forwarded().map((envelope) => [envelope.id, envelope.text, envelope.host]), [["session:s7", "Do thing 7.", "mac"]], "the queued activation travels as it arrived");
+  assert.deepEqual([(await intake.status()).pending, (await intake.status()).done], [1, 1], "the parked ticket stays here");
+
+  parked.delete("i8");
+  now += 60 * 60 * 1000;
+  await intake.retry();
+  now += 60 * 60 * 1000;
+  await intake.retry();
+  assert.deepEqual(forwarded().map((envelope) => envelope.id), ["session:s7", "session:s8"], "each goes on once the plan is decided, and only once");
+  assert.equal((await intake.status()).pending, 0);
+  assert.equal(starts, 0, "a draining host starts none of them");
+});
+
 
 // The receiving host of the resume tests: the real TicketStarter imports the envelope's resume
 // against a real repository (the branch and commit checks are real git), while a launcher records
