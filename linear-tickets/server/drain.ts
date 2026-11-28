@@ -337,10 +337,26 @@ export class DrainRouter implements ActivationSink {
     try { owner = await this.ownerFor(request.issueId); }
     catch (error) { ownershipError = this.reason(error); }
     if (owner) return null;
-    // Everything that cannot be forwarded right now is written down first, so the prompt is never
-    // lost and the sweep picks it up. The queue is never pruned: an unacknowledged activation is
-    // the only copy of the owner's prompt.
-    const envelope = await this.envelope(request);
+    return this.queue(await this.envelope(request), peer, ownershipError);
+  }
+
+  // Hands on an activation this host's own intake accepted while it was still a destination and
+  // that still waits here after the host turned to draining. It travels as it arrived, under its
+  // own id, so the peer deduplicates a repeat. Null: not draining, or an allowed agent here still
+  // owns the ticket. A failed ownership read throws -- the caller keeps the activation.
+  async forward(envelope: ActivationEnvelope): Promise<ActivationTake> {
+    const { mode, peer } = (await this.deps.settings.read()).activation;
+    if (mode !== "remote" || !peer) return null;
+    await this.readyNow();
+    if (!(await this.allowlist.load()).seededAt) await this.sweep();
+    if (await this.ownerFor(envelope.issueId)) return null;
+    return this.queue(envelope, peer, null);
+  }
+
+  // Everything that cannot be forwarded right now is written down first, so the prompt is never
+  // lost and the sweep picks it up. The queue is never pruned: an unacknowledged activation is
+  // the only copy of the owner's prompt.
+  private async queue(envelope: ActivationEnvelope, peer: string, ownershipError: string | null): Promise<ActivationTake> {
     let crossedCap = false;
     await this.outbox.update((outbox) => {
       const before = Object.keys(outbox.entries).length;
@@ -351,7 +367,7 @@ export class DrainRouter implements ActivationSink {
     if (ownershipError) return { held: `whether this host still owns the ticket could not be read (${ownershipError}); nothing was started and the ticket is queued` };
     // The work goes to the peer: this host's watchdog stops recovering the ticket's older roots. A
     // failure is logged; the ticket's agents here are then still judged, as before the forward.
-    await this.deps.watchdog?.transferred(request.issueId, request.identifier).catch((error: unknown) => this.log(`activation routing: recording ${request.identifier} as handed over for the watchdog failed: ${this.reason(error)}`));
+    await this.deps.watchdog?.transferred(envelope.issueId, envelope.identifier).catch((error: unknown) => this.log(`activation routing: recording ${envelope.identifier} as handed over for the watchdog failed: ${this.reason(error)}`));
     let state: { ok: true } | { ok: false; reason: string };
     try { state = await this.routable(); }
     catch (error) { state = { ok: false, reason: `this host's own state is unreadable (${this.reason(error)})` }; }
