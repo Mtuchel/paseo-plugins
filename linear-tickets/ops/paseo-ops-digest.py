@@ -8,7 +8,9 @@ on the Mac). Each run:
      origin/main (never the shared local `main`, never `gt`);
   2. reads the Paseo agents of this host and of every host in ~/.paseo/ops-digest/remotes
      (over SSH, `--agents-json`; each snapshot names the resolved script file and its checkout's
-     HEAD as `source`, TUC-1253): in error (a rate-limited agent names the restart the plugin
+     HEAD as `source`, TUC-1253, and carries that host's linear-tickets pull request watch and
+     crash recovery records reduced to owner/auto flags as `pluginEvidence`, TUC-1252): in error
+     (a rate-limited agent names the restart the plugin
      scheduled for it, TUC-1206), waiting on the owner (permission or open plan
      review), ticket agents silent for more than 2 h, and tickets still labelled
      `<dispatch label>-running` without a live agent; and how many proposals in open
@@ -259,6 +261,107 @@ def resume_time(ts, now):
     at, today = datetime.fromtimestamp(ts, TZ), datetime.fromtimestamp(now, TZ)
     return at.strftime("%d.%m. %H:%M" if at.date() != today.date() else "%H:%M")
 
+
+# ---------------------------------------------------------------------------- plugin evidence (pure)
+
+# The versioned owner/auto flags a host's `--agents-json` snapshot carries as `pluginEvidence`
+# (TUC-1252): {"version": 1, "prWatch": {"<pr number>": row}|None, "crashes": {"<agent id>":
+# row}|None}, each row exactly {"owner": bool, "auto": bool}. None: that host's record file is
+# missing, unreadable or malformed. Raw records (URLs, texts, heads, commands) never leave a host.
+PLUGIN_EVIDENCE_VERSION = 1
+RECORD_ID = re.compile(r"[A-Za-z0-9_.@-]{1,256}")
+PULL_NUMBER = re.compile(r"[1-9]\d{0,9}")
+PULL_RECORD = re.compile(re.escape(PULL_URL.format("")) + r"([1-9]\d{0,9})")
+
+
+def normalize_pr_watch(data):
+    """The pull request watch (`pr-watch.json`, {url: record}) reduced to {"<number>": row} for
+    tuchel-platform's pull requests; other repositories' records are ignored. owner: the watch
+    escalated a range to the owner. auto: it nudged, handled a drop, ran a queue action or made
+    the backstop's Greptile review request. None when the file is not an object or a relevant
+    record is malformed: one bad record makes the source unknown, never "nothing done"."""
+    if not isinstance(data, dict):
+        return None
+    rows = {}
+    for url, record in data.items():
+        matched = PULL_RECORD.fullmatch(url) if isinstance(url, str) else None
+        if not matched:
+            continue
+        if not isinstance(record, dict):
+            return None
+        escalated, nudges = record.get("escalated", False), record.get("nudges", {})
+        acted = [record.get(field, []) for field in ("drops", "actions", "greptile")]
+        if type(escalated) is not bool or not isinstance(nudges, dict):
+            return None
+        acted += list(nudges.values())
+        if not all(isinstance(value, list) for value in acted):
+            return None
+        rows[matched.group(1)] = {"owner": escalated, "auto": any(acted)}
+    return rows
+
+
+def normalize_crashes(data):
+    """Crash recovery (`crash-recovery.json`, {agent id: record}) reduced to {"<agent id>": row}.
+    owner: the record is escalated to the owner. auto: the plugin restarted the agent at least
+    once. None when the file is not an object or any record is malformed."""
+    if not isinstance(data, dict):
+        return None
+    rows = {}
+    for agent_id, record in data.items():
+        if not isinstance(agent_id, str) or not RECORD_ID.fullmatch(agent_id) or not isinstance(record, dict):
+            return None
+        escalated, restarts = record.get("escalated", False), record.get("restarts", 0)
+        if type(escalated) is not bool or not _num(restarts) or restarts < 0:
+            return None
+        rows[agent_id] = {"owner": escalated, "auto": restarts > 0}
+    return rows
+
+
+def parse_plugin_rows(rows, key):
+    """One `pluginEvidence` component with every key matching `key` and every row exactly two
+    booleans (other fields are dropped), or None when it is absent or malformed."""
+    if not isinstance(rows, dict):
+        return None
+    safe = {}
+    for name, row in rows.items():
+        if (not isinstance(name, str) or not key.fullmatch(name) or not isinstance(row, dict)
+                or type(row.get("owner")) is not bool or type(row.get("auto")) is not bool):
+            return None
+        safe[name] = {"owner": row["owner"], "auto": row["auto"]}
+    return safe
+
+
+def parse_plugin_evidence(data):
+    """A snapshot's `pluginEvidence` as {"prWatch", "crashes"}: both None (unknown) when it is
+    missing (an older host) or not version 1; a malformed component is None on its own."""
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != PLUGIN_EVIDENCE_VERSION:
+        return {"prWatch": None, "crashes": None}
+    return {"prWatch": parse_plugin_rows(data.get("prWatch"), PULL_NUMBER),
+            "crashes": parse_plugin_rows(data.get("crashes"), RECORD_ID)}
+
+
+def parse_resume_snapshot(data):
+    """A host's limit-resume store as its snapshot carries it ({"pending": {agent id: epoch s},
+    "started": [agent id]}) with `started` as a set, or None when absent (an older host, or its
+    store unreadable there) or malformed."""
+    if not isinstance(data, dict) or not isinstance(data.get("pending"), dict) or not isinstance(data.get("started"), list):
+        return None
+    if not all(isinstance(agent_id, str) and _num(at)
+               for agent_id, at in data["pending"].items()):
+        return None
+    if not all(isinstance(agent_id, str) for agent_id in data["started"]):
+        return None
+    return {"pending": dict(data["pending"]), "started": set(data["started"])}
+
+
+def combine_flags(values):
+    """One flag from several sources: True when any is, else None when any is unknown or there
+    is no source, else False."""
+    values = list(values)
+    if any(value is True for value in values):
+        return True
+    return None if not values or any(value is None for value in values) else False
+
 # ---------------------------------------------------------------------------- planner recovery (pure)
 
 PLANNER_HISTORY_S = 8 * 24 * 3600
@@ -266,7 +369,7 @@ PLANNER_HISTORY_S = 8 * 24 * 3600
 
 def planner_id(value):
     """Opaque record identities, never text, labels or commands."""
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,256}", value):
+    if not isinstance(value, str) or not RECORD_ID.fullmatch(value):
         raise ValueError("invalid planner identity")
     return value
 
@@ -1633,39 +1736,39 @@ def item_evidence(key, payload, at, host, evidence):
     request watch / crash record escalated to the owner. auto: the watch nudged, handled a drop,
     ran a queue action or made the backstop's one Greptile review request, or the agent was
     restarted (crash recovery, or the limit-resume store where the incident resolved `started`; a
-    pending, cancelled or claimed one earns nothing). None: unknown (another host's item, an
-    unreadable record file, a kind without a record). Only these two flags leave the records."""
+    pending, cancelled or claimed one earns nothing). An agent item reads only its own host's
+    records; a pull request item every host's watch, per flag (any True wins, else any unknown
+    host makes it unknown; a host whose watch has no record for it counts as False). None:
+    unknown (an unreachable or older host, an unreadable record file, a kind without a record).
+    Only these two flags leave the records."""
     waiting = True if payload.get("group") == "waiting" else None
-    sources = evidence.get("plannerRecovery") or {}
-    planner = sources.get("" if at == host else at)
+    source = "" if at == host else at
+    planner = (evidence.get("plannerRecovery") or {}).get(source)
     if payload.get("group") == "planners":
         return (True if payload.get("detail") == "usage-limit recovery held for owner" else False,
                 key.startswith("planner-confirmed:"))
-    if key.startswith("agent-error:") and planner is not None:
-        matched = AGENT_KEY.match(key)
-        if matched and any(row.get("failedAgentId") == matched.group(1) for row in planner["completed"]):
-            return waiting, True
     pull, agent = PULL_KEY.match(key), AGENT_KEY.match(key)
-    if (at is not None and at != host) or not (pull or agent):
-        return waiting, None
-    records = evidence.get("prWatch") if pull else evidence.get("crashes")
-    resumes = None if pull else evidence.get("limitResumes")
-    credited = (not pull and key.startswith("agent-error:") and isinstance(resumes, dict)
-                and agent.group(1) in (resumes.get("started") or ()))
-    if records is None:
-        return (waiting, True) if credited else (waiting, None)
-    record = records.get(PULL_URL.format(pull.group(1)) if pull else agent.group(1))
-    record = record if isinstance(record, dict) else {}
-    owner = waiting or bool(record.get("escalated"))
     if pull:
-        nudges = record.get("nudges")
-        auto = (isinstance(nudges, dict) and any(isinstance(v, list) and v for v in nudges.values())
-                or bool(record.get("drops")) or bool(record.get("actions")) or bool(record.get("greptile")))
-        return owner, bool(auto)
-    restarts = record.get("restarts")
-    if (isinstance(restarts, (int, float)) and restarts > 0) or credited:
+        none = {"owner": False, "auto": False}
+        rows = [None if found is None else found.get(pull.group(1), none)
+                for found in (evidence.get("prWatch") or {}).values()]
+        owner = combine_flags(None if row is None else row["owner"] for row in rows)
+        return (True if waiting else owner), combine_flags(None if row is None else row["auto"] for row in rows)
+    if not agent or at is None:
+        return waiting, None
+    crashes = (evidence.get("crashes") or {}).get(source)
+    resumes = (evidence.get("limitResumes") or {}).get(source)
+    error, agent_id = key.startswith("agent-error:"), agent.group(1)
+    credited = error and ((resumes is not None and agent_id in resumes["started"])
+                          or (planner is not None
+                              and any(row.get("failedAgentId") == agent_id for row in planner["completed"])))
+    if crashes is None:
+        return waiting, (True if credited else None)
+    row = crashes.get(agent_id, {"owner": False, "auto": False})
+    owner = bool(waiting or row["owner"])
+    if row["auto"] or credited:
         return owner, True
-    return owner, None if key.startswith("agent-error:") and resumes is None else False
+    return owner, None if error and resumes is None else False
 
 
 def item_line(event, key, payload, first_seen, t, at, *, stale, owner, auto):
@@ -1687,7 +1790,8 @@ def history_events(previous_items, merged, units, now, *, host, read_hosts, evid
     """This run's history lines: first the `run` line (every unit read and whether it was, plus
     `pulls/<n>` for each pull request with a fresh item), then per item sorted by key `opened`
     (new), `open` (still there; `stale` when its unit failed) or `cleared` (gone).
-    `evidence` = {"prWatch": dict|None, "crashes": dict|None} as read at this run."""
+    `evidence` = {"prWatch", "crashes", "limitResumes", "plannerRecovery"}, each {host: source}
+    ("" this host, else its SSH target; a source None when unknown) as read at this run."""
     outcome = {}
     for u in units:
         outcome[u["unit"]] = outcome.get(u["unit"], True) and bool(u.get("ok"))
@@ -1830,6 +1934,9 @@ class HostIO:
         self._local_planner_loaded = False
         self._local_planner = None
         self._planner_sources = None
+        self._plugin_evidence = None
+        self._local_resumes_loaded = False
+        self._local_resumes = None
         self._projects_loaded = False
         self._projects_data = None
         self._projects_problem = None
@@ -1880,18 +1987,40 @@ class HostIO:
                 failed[snapshot["_host"]] = reported if reported in ("timeout", "network", "rate limit", "error", "unreadable response", "missing file") else "error"
         return failed
 
+    def local_limit_resumes(self):
+        """This host's limit-resume store (TUC-1206), read once per run: None when the file is
+        unreadable or invalid; a missing file is "nothing scheduled"."""
+        if not self._local_resumes_loaded:
+            self._local_resumes_loaded = True
+            try:
+                with open(LIMIT_RESUMES) as f:
+                    self._local_resumes = parse_limit_resumes(json.load(f))
+            except FileNotFoundError:
+                self._local_resumes = {"pending": {}, "started": set()}
+            except (OSError, ValueError):
+                self._local_resumes = None
+        return self._local_resumes
+
     def limit_resumes(self):
-        """The limit-resume store of the linear-tickets plugin, with every other host's store
-        from its snapshot merged in (TUC-1206; their entries name their own agents). None when
-        the local file is unreadable or invalid; a missing file is "nothing scheduled"."""
-        try:
-            with open(LIMIT_RESUMES) as f:
-                local = parse_limit_resumes(json.load(f))
-        except FileNotFoundError:
-            local = {"pending": {}, "started": set()}
-        except (OSError, ValueError):
-            local = None
-        return merge_limit_resumes(local, self.remotes())
+        """The local limit-resume store with every other host's store from its snapshot merged
+        in (their entries name their own agents); None when the local one is unknown."""
+        return merge_limit_resumes(self.local_limit_resumes(), self.remotes())
+
+    def plugin_evidence(self):
+        """This host's pull request watch and crash recovery records reduced to owner/auto flags
+        (TUC-1252), read once per run: {"prWatch", "crashes"}, each None when its file is missing,
+        unreadable or malformed."""
+        if self._plugin_evidence is None:
+            found = {}
+            for name, path, normalize in (("prWatch", PR_WATCH, normalize_pr_watch),
+                                          ("crashes", CRASHES, normalize_crashes)):
+                try:
+                    with open(path) as f:
+                        found[name] = normalize(json.load(f))
+                except (OSError, ValueError):
+                    found[name] = None
+            self._plugin_evidence = found
+        return dict(self._plugin_evidence)
 
     def project_records(self):
         """One file observation shared by owner alerts and usage-limit reporting."""
@@ -1991,18 +2120,20 @@ class HostIO:
         return sources
 
     def evidence(self):
-        """The pull request watch, crash recovery and limit-resume records of the linear-tickets
-        plugin, as they are now (each None when unreadable); history lines keep only owner/auto
-        flags."""
-        found = {}
-        for name, path in (("prWatch", PR_WATCH), ("crashes", CRASHES)):
-            try:
-                with open(path) as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
-                data = None
-            found[name] = data if isinstance(data, dict) else None
-        found["limitResumes"] = self.limit_resumes()
+        """Per host ("" this one, else its SSH target) the owner/auto flags of the linear-tickets
+        plugin's pull request watch and crash recovery, its limit-resume store and its planner
+        recovery, as they are now. Another host's come from its snapshot (`pluginEvidence`,
+        `limitResumes`, `plannerRecovery`); a host that could not be read, or an older one
+        without the fields, gives None (unknown). History lines keep only owner/auto flags."""
+        local = parse_plugin_evidence({"version": PLUGIN_EVIDENCE_VERSION, **self.plugin_evidence()})
+        found = {"prWatch": {"": local["prWatch"]}, "crashes": {"": local["crashes"]},
+                 "limitResumes": {"": self.local_limit_resumes()}}
+        snapshots = {snapshot["_host"]: snapshot for snapshot in self.remotes()}
+        for target in self.remote_targets():
+            snapshot = snapshots.get(target, {})
+            plugin = parse_plugin_evidence(snapshot.get("pluginEvidence"))
+            found["prWatch"][target], found["crashes"][target] = plugin["prWatch"], plugin["crashes"]
+            found["limitResumes"][target] = parse_resume_snapshot(snapshot.get("limitResumes"))
         found["plannerRecovery"] = self.planner_recovery(time.time())
         return found
 
@@ -2048,6 +2179,7 @@ class HostIO:
         resumes = self.limit_resumes()
         if resumes is not None:
             snapshot["limitResumes"] = {"pending": resumes["pending"], "started": sorted(resumes["started"])}
+        snapshot["pluginEvidence"] = {"version": PLUGIN_EVIDENCE_VERSION, **self.plugin_evidence()}
         snapshot["plannerRecovery"] = self.local_planner_recovery(time.time()) if snapshot["agentSource"]["ok"] else None
         snapshot["source"] = snapshot_source()
         return snapshot

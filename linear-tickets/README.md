@@ -4784,6 +4784,37 @@ assert u.get("agents" + h) is True, "AC-5 Mac agents unit"
 assert u.get("planners" + h) is True and u.get("planner_recovery" + h) is True, "AC-8 Mac planner units"'
 ```
 
+After a change to `pluginEvidence` (TUC-1252), check from server087 that the Mac's snapshot
+carries it, with `<commit>` the commit that must have reached the Mac. The script reads the snapshot
+through the same SSH path, validates it with the parser of server087's checkout, and then reads
+the hourly history lines after the latest `run` line: run it after the first hourly run following
+the switch. A component the Mac cannot read prints `unknown`; that is a true answer (the plugin has
+not written the file there), not a failure.
+
+```sh
+python3 - <commit> <<'EOF'
+import importlib.util, json, os, subprocess, sys
+merge, mac, checkout = sys.argv[1], "mirko@100.81.37.89", os.path.expanduser("~/dev/paseo-plugins")
+out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", mac, "x"], capture_output=True, text=True, check=True).stdout
+d = json.loads(out.strip().splitlines()[-1]); s = d.get("source") or {}; e = d.get("pluginEvidence")
+assert str(s.get("script")).endswith("/dev/paseo-plugins/linear-tickets/ops/paseo-ops-digest.py"), "source.script"
+subprocess.run(["git", "-C", checkout, "fetch", "-q", "origin"], check=True)
+assert s.get("rev") and subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", merge, s["rev"]]).returncode == 0, "source.rev"
+spec = importlib.util.spec_from_file_location("digest", f"{checkout}/linear-tickets/ops/paseo-ops-digest.py")
+digest = importlib.util.module_from_spec(spec); spec.loader.exec_module(digest)
+parsed = digest.parse_plugin_evidence(e)
+assert isinstance(e, dict) and type(e.get("version")) is int and e["version"] == 1, "pluginEvidence version"
+assert all(e.get(k) == v for k, v in parsed.items()), "pluginEvidence rows"
+print("Mac evidence:", {k: "unknown" if v is None else f"{len(v)} rows" for k, v in parsed.items()})
+lines = [json.loads(l) for l in open(os.path.expanduser("~/.paseo/ops-digest/history.jsonl")) if l.strip()]
+last = max(i for i, l in enumerate(lines) if l.get("event") == "run")
+assert lines[last]["units"].get("agents@" + mac) is True and mac in lines[last]["hosts"], "Mac agents read"
+items = [l for l in lines[last + 1:] if "key" in l]
+assert all(f in l and type(l[f]) in (bool, type(None)) for l in items for f in ("owner", "auto")), "history flags"
+print(len(items), "item lines,", sum(l["host"] == mac and l["auto"] is not None for l in items), "Mac items with a known auto flag")
+EOF
+```
+
 **Run by hand.**
 
 ```sh
@@ -4802,6 +4833,19 @@ within 5 s or the file is outside a checkout). A change to the snapshot reaches 
 Mac checkout's `git pull --ff-only`; no plugin reload is needed for it, because every call starts
 the script fresh. Other plugin changes in that pull keep their own reload steps.
 
+The snapshot also carries `pluginEvidence` (TUC-1252), the owner/auto flags of this host's
+linear-tickets plugin for the history lines below: `{"version": 1, "prWatch": {"<pr number>":
+row} | null, "crashes": {"<agent id>": row} | null}`, every row exactly `{"owner": bool, "auto":
+bool}`. `prWatch` covers only tuchel-platform's pull requests in `pr-watch.json`; `crashes` every
+record in `crash-recovery.json`. A component is `null` when its file is missing, unreadable or
+malformed (one bad record makes it `null`, never "nothing done"); `{}` means read and empty. No
+URL, text, head, command or other raw record leaves the host. The reader is strict: a host whose
+snapshot has no `pluginEvidence` (an older script) or another `version` gives unknown for both
+components of that host, never `false`; a component with any other key, or a row without boolean
+`owner` and `auto`, gives unknown for that component alone. Extra row fields are dropped (the
+producer never writes them; the check below rejects them). Missing producer files on a host stay
+unknown until its plugin writes them.
+
 **History.** Every publishing run appends JSON lines, one `run` line and one line per item:
 
 - `{"t", "event": "run", "host", "units": {unit: read?}, "hosts": [...], "items": n}`: every unit
@@ -4814,12 +4858,21 @@ the script fresh. Other plugin changes in that pull keep their own reload steps.
 - `{"t", "event": "opened" | "open" | "cleared", "key", "kind", "unit", "first", "attention",
   "section", "group", "ticket", "host", "stale", "owner", "auto"}`: an item that is new, still
   there (`stale` when its source could not be read) or gone. Never a title, detail, command or
-  URL. `owner` is `true` when the item waits on the owner or the plugin escalated it to the owner
-  (`pr-watch.json`, `crash-recovery.json`), `false` when those records are readable and show
-  neither, `null` (unknown) for another host's items or unreadable records. `auto` is `true` when
-  the plugin acted on it (pull request nudges, drop handling, queue actions or a Greptile
-  request; agent restarts), `false` or `null` likewise. Both are read at that run, so later
-  changes never rewrite old lines.
+  URL. Both flags are read at that run from the plugin's record files: this host's own, or
+  another host's `pluginEvidence` and `limitResumes` from its snapshot. `owner` is `true`
+  when the item waits on the owner or the plugin escalated it to the owner (`pr-watch.json`,
+  `crash-recovery.json`), `false` when those records are readable and show neither, `null`
+  (unknown) when its host could not be read, is older than its `pluginEvidence`, or its records are
+  unreadable. `auto` is `true` when the plugin acted on it (pull request nudges, drop handling,
+  queue actions or a Greptile request; agent restarts by crash recovery, a `started` limit resume
+  or planner recovery), `false` or `null` likewise. A pull request item reads every host's watch
+  and combines each flag on its own: `true` when any host's is, else `null` when any host is
+  unknown, else `false` (a host whose watch has no record of that pull request counts as `false`);
+  another repository's pull request with the same number never counts. An agent item reads only
+  its own host. The flags record that the plugin acted, cumulatively in the records, not that it
+  fixed anything. Crash records rarely give `owner: true`: the plugin clears the old `escalated`
+  flag on every load (`cutOverCrashes`). Old lines are never rewritten: lines written before a
+  host carried `pluginEvidence` keep their `null`.
 
 `kind` is `item_kind()`: the section plus the detail without parenthesised parts, with `#N` for
 pull request references, `N` for every other number and the reviewed commit taken out of the
