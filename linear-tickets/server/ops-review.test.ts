@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { AgentApi } from "./agent-app";
 import { Credentials } from "./credentials";
 import { LinearService, type CreatedIssueRef, type IssueStatus, type OpsMarkerIssue } from "./linear";
-import { analyse, berlinWeek, pidLock, readHistory, runCollect, runFile, sourceOf, type FileDeps, type OpsReader } from "./ops-review";
+import { analyse, berlinWeek, pidLock, readHistory, runCollect, runFile, sourceOf, ticketDescription, trendOf, weekLabel, type FileDeps, type OpsReader } from "./ops-review";
 import { AppOnlyToken, AppWriter, type OpsWriter } from "./owner-decisions";
 
 const HOUR = 3_600_000;
@@ -432,7 +432,7 @@ units = [
     {"unit": "agents@" + mac, "ok": False},
     {"unit": "planner_recovery@" + mac, "ok": True},
 ]
-evidence = {"prWatch": None, "crashes": {}, "limitResumes": None, "plannerRecovery": sources}
+evidence = {"prWatch": {"": None, mac: None}, "crashes": {"": {}, mac: None}, "limitResumes": {"": None, mac: None}, "plannerRecovery": sources}
 state = digest.empty_state()
 lines = []
 previous = state["items"]
@@ -475,6 +475,94 @@ test("planner history from the real Python digest feeds the weekly review", asyn
     const report = await runFile(deps(home, world));
     assert.deepEqual(report.created, []);
     assert.deepEqual(world.writes, []);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+// The fixture driver for the plugin's evidence (TUC-1252): the real digest writes the lines of six
+// hourly runs. Pull requests 917 and 918 open at hour 0 while the Mac is unread; at hour 2 the Mac's
+// snapshot arrives with its watch (917 escalated and nudged, 919 known without action) and its
+// crash recovery (agent-1 restarted); 918 clears that hour, 917 at hour 3, 919 and agent-1 at 4.
+const EVIDENCE_DRIVER = `
+import importlib.util
+import json
+import sys
+
+module, out, start, host, mac = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+spec = importlib.util.spec_from_file_location("paseo_ops_digest", module)
+digest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(digest)
+
+def pull(number):
+    return {"key": "pr:%d:check-failed" % number, "unit": "pulls/%d" % number, "section": "pulls", "attention": True,
+            "title": "#%d" % number, "detail": "failed: ci / Lint", "group": number}
+
+agent = {"key": "agent-error:agent-1", "unit": "agents@" + mac, "section": "agents", "group": "error", "attention": True,
+         "title": "SECRET", "detail": "in error: other error", "ticket": "TUC-9"}
+open_at = [[pull(917), pull(918)], [pull(917), pull(918)], [pull(917), pull(919), agent], [pull(919), agent], [], []]
+snapshot = digest.parse_plugin_evidence({"version": 1, "prWatch": {"917": {"owner": True, "auto": True}, "919": {"owner": False, "auto": False}},
+                                         "crashes": {"agent-1": {"owner": False, "auto": True}}})
+state = digest.empty_state()
+lines = []
+previous = state["items"]
+for hour, items in enumerate(open_at):
+    now = start + hour * 3600
+    read = hour >= 2
+    evidence = {"prWatch": {"": {}, mac: snapshot["prWatch"] if read else None},
+                "crashes": {"": {}, mac: snapshot["crashes"] if read else None},
+                "limitResumes": {"": {"pending": {}, "started": set()}, mac: {"pending": {}, "started": set()} if read else None},
+                "plannerRecovery": {"": None, mac: None}}
+    units = [{"unit": "agents", "ok": True}, {"unit": "pulls", "ok": True}, {"unit": "agents@" + mac, "ok": read}]
+    state, _ = digest.merge_run(state, items, [], now)
+    lines += digest.history_events(previous, state, units, now, host=host, read_hosts=digest.hosts_read(units, host), evidence=evidence)
+    previous = state["items"]
+with open(out, "w") as handle:
+    json.dump(lines, handle)
+`;
+
+test("the plugin's owner/auto flags from the real Python digest reach the weekly review", async () => {  // TUC-1252 AC-4
+  const home = await temporary();
+  try {
+    const module = fileURLToPath(new URL("../ops/paseo-ops-digest.py", import.meta.url));
+    const driver = join(home, "driver.py");
+    const written = join(home, "lines.json");
+    await writeFile(driver, EVIDENCE_DRIVER);
+    await exec("python3", [driver, module, written, String(Math.floor((NOW - 2 * DAY) / 1000)), SERVER, MAC]);
+    const lines: { event: string; key: string; t: string }[] = JSON.parse(await readFile(written, "utf8"));
+    assert.ok(!JSON.stringify(lines).includes("SECRET"));
+    const perRun = lines.filter((line) => line.event !== "run").map((line) => `${line.t} ${line.key}`);
+    assert.equal(new Set(perRun).size, perRun.length);
+    // Every source read every hour; last week's problem was written before the plugin's evidence existed: it stays unknown.
+    const older = healthy().problem("pulls: failed: ci / Lint", NOW - 9 * DAY, { key: "pr:900:check-failed", owner: null, auto: null });
+    await writeFile(join(home, "history.jsonl"), `${[...older.lines, ...lines.map((line) => JSON.stringify(line))].join("\n")}\n`);
+    const history = await readHistory(home, NOW - 35 * DAY, NOW);
+    assert.equal(history.malformed.size, 0);
+    assert.equal(history.duplicates, 0);
+    const result = analyse(history, NOW, { this: 20, last: 10 });
+    const pulls = result.rows.find((found) => found.kind === "pulls: failed: ci / Lint")!;
+    assert.deepEqual(result.byKind.get(pulls.kind)!.map((occurrence) => occurrence.key),
+      ["pr:900:check-failed", "pr:917:check-failed", "pr:918:check-failed", "pr:919:check-failed"]);
+    // 917: escalated and nudged once the Mac was read; 918: cleared before, unknown; 919: known, neither.
+    assert.deepEqual(pulls.this.owner, { yes: 1, no: 1, unknown: 1 });
+    assert.deepEqual(pulls.this.auto, { yes: 1, no: 1, unknown: 1 });
+    assert.deepEqual(pulls.last.owner, { yes: 0, no: 0, unknown: 1 });
+    const agents = result.rows.find((found) => found.kind === "agents: in error: other error")!;
+    assert.deepEqual([agents.this.owner, agents.this.auto], [{ yes: 0, no: 1, unknown: 0 }, { yes: 1, no: 0, unknown: 0 }]);
+    assert.deepEqual(result.byKind.get(agents.kind)!.map((occurrence) => occurrence.host), [MAC]);
+    const trend = trendOf(result, weekLabel(NOW));
+    assert.deepEqual([trend.headline.this.ownerTrue, trend.headline.this.clearedWithoutOwner, trend.headline.this.clearedKnownOwner, trend.headline.this.clearedUnknownOwner], [1, 2, 3, 1]);
+    assert.deepEqual([trend.headline.last.ownerTrue, trend.headline.last.clearedWithoutOwner, trend.headline.last.clearedKnownOwner, trend.headline.last.clearedUnknownOwner], [0, 0, 0, 1]);
+    assert.equal(trend.kinds.find((found) => found.kind === pulls.kind)!.thisWeek, 3);
+    const report = await runCollect(deps(home, new World()));
+    assert.match(report, /without recorded owner\/wait flag: 67 % \(2 of 3 with known flag, 1 unknown\) — last week unknown \(0 of 0 with known flag, 1 unknown\)/);
+    const cells = (line: string) => line.split("|").slice(1, -1).map((cell) => cell.trim());
+    const reportLines = report.split("\n");
+    const headings = cells(reportLines.find((line) => line.startsWith("| Kind |"))!);
+    const values = cells(reportLines.find((line) => line.startsWith(`| \`${pulls.kind}\` |`))!);
+    const row = Object.fromEntries(headings.map((heading, index) => [heading, values[index]]));
+    assert.deepEqual([row["New (7 days)"], row["Owner/wait flag (yes / no / unknown)"], row["Plugin acted (yes / no / unknown)"]], ["3", "1 / 1 / 1", "1 / 1 / 1"]);
+    const description = ticketDescription(pulls, result);
+    assert.match(description, /^\| Owner\/wait flag \(yes \/ no \/ unknown\) \| 1 \/ 1 \/ 1 \| 0 \/ 0 \/ 1 \|$/m);
+    assert.match(description, /^\| The plugin acted on it \(yes \/ no \/ unknown\) \| 1 \/ 1 \/ 1 \| 0 \/ 0 \/ 1 \|$/m);
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 

@@ -129,7 +129,8 @@ class FakeIO:
         self.unreachable = {}
         self.targets = []
         self.limit_resumes_data = {"pending": {}, "started": set()}
-        self.evidence_data = {"prWatch": None, "crashes": None, "limitResumes": {"pending": {}, "started": set()}}
+        self.evidence_data = {"prWatch": {"": None}, "crashes": {"": None},
+                              "limitResumes": {"": {"pending": {}, "started": set()}}}
         self.usage_data = {"version": 1, "hours": {}}
         self.usage_error = None
         self.planner_sources_data = {digest.HOST_NAME: {"ok": True, "failures": []}}
@@ -934,15 +935,24 @@ class LimitResumesTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_missing_file_is_no_data_and_a_broken_one_is_unknown(self):
-        host = digest.HostIO(sync_repo=False, remotes=False)
         with mock.patch.object(digest, "LIMIT_RESUMES", self.path):
-            self.assertEqual(host.limit_resumes(), {"pending": {}, "started": set()})
+            self.assertEqual(digest.HostIO(sync_repo=False, remotes=False).limit_resumes(),
+                             {"pending": {}, "started": set()})
             broken = ("{not json", json.dumps({"version": 2, "pending": {}, "incidents": {}}),
                       json.dumps({"pending": {}, "incidents": {}}), json.dumps([]))
             for text in broken:
                 with open(self.path, "w") as f:
                     f.write(text)
-                self.assertIsNone(host.limit_resumes())
+                self.assertIsNone(digest.HostIO(sync_repo=False, remotes=False).limit_resumes())
+
+    def test_one_run_reads_the_store_once(self):
+        host = digest.HostIO(sync_repo=False, remotes=False)
+        self.store({"version": 1, "pending": {}, "incidents": {"TUC-1": [{"failedAgentId": "a1", "resolution": "started"}]}})
+        with mock.patch.object(digest, "LIMIT_RESUMES", self.path):
+            first = host.limit_resumes()
+            os.remove(self.path)
+            self.assertEqual(host.limit_resumes(), first)
+            self.assertEqual(host.local_limit_resumes(), {"pending": {}, "started": {"a1"}})
 
     def test_parse_keeps_the_pending_times_and_only_started_incidents(self):
         data = {"version": 1,
@@ -1104,7 +1114,9 @@ class LimitResumeRunTest(RunCase):
         self.io.limit_resumes_data = {"pending": {local["id"]: at("2026-09-30T12:05:00Z"),
                                                   remote["id"]: at("2026-10-01T12:05:00Z")},
                                       "started": {local["id"]}}
-        self.io.evidence_data = {"prWatch": None, "crashes": {}, "limitResumes": self.io.limit_resumes_data}
+        # Each host's own store: the remote one is unknown here, the merged rendering store is not.
+        self.io.evidence_data = {"prWatch": {"": None, "mac": None}, "crashes": {"": {}, "mac": {}},
+                                 "limitResumes": {"": {"pending": {}, "started": {local["id"]}}, "mac": None}}
         self.assertEqual(self.run_at(WED_10_05), 0)
         items = self.saved()["items"]
         self.assertEqual(items[f"agent-error:{local['id']}"]["payload"]["detail"],
@@ -1116,6 +1128,26 @@ class LimitResumeRunTest(RunCase):
         self.assertEqual({line["key"]: line["auto"] for line in lines
                           if line.get("key", "").startswith("agent-error")},
                          {f"agent-error:{local['id']}": True, f"agent-error:{remote['id']}": None})
+
+    def test_a_started_resume_credits_only_the_agent_on_the_host_that_restarted_it(self):  # TUC-1252 AC-2
+        local = {"id": "local1234567", "name": "TUC-1 work", "status": "error", "cwd": "/tmp"}
+        remote = {"id": "remote1234567", "name": "TUC-2 remote", "status": "error", "cwd": "/tmp", "_host": "mac"}
+        self.io.agent_list = [local, remote]
+        self.io.targets = ["mac"]
+        self.io.error_lines = {a["id"]: "429 rate limit" for a in (local, remote)}
+        # Each host names the other's agent as started: neither credits across hosts.
+        self.io.evidence_data = {"prWatch": {"": {}, "mac": {}}, "crashes": {"": {}, "mac": {}},
+                                 "limitResumes": {"": {"pending": {}, "started": {remote["id"]}},
+                                                  "mac": {"pending": {}, "started": {local["id"]}}}}
+        self.assertEqual(self.run_at(WED_10_05), 0)
+        lines = read_lines(os.path.join(self.history, "history.jsonl"))
+        flags = {line["key"]: line["auto"] for line in lines if line.get("key", "").startswith("agent-error")}
+        self.assertEqual(flags, {f"agent-error:{local['id']}": False, f"agent-error:{remote['id']}": False})
+        self.io.evidence_data["limitResumes"]["mac"] = {"pending": {}, "started": {remote["id"]}}
+        self.assertEqual(self.run_at(WED_11_05), 0)
+        lines = read_lines(os.path.join(self.history, "history.jsonl"))
+        self.assertEqual([line["auto"] for line in lines if line.get("key") == f"agent-error:{remote['id']}"],
+                         [False, True])
 
 
 class ProjectPlannerRunTest(RunCase):
@@ -1503,67 +1535,128 @@ def agent_payload(key, unit, group):
             "title": "agent x \"secret plan\"", "detail": "in error: other error", "ticket": "TUC-1"}
 
 
+REMOTE = "mirko@x"
+NO_RESUMES = {"pending": {}, "started": set()}
+
+
+def evidence(pr=None, crashes=None, resumes=NO_RESUMES, remote_pr=None, remote_crashes=None, remote_resumes=None,
+             planners=None):
+    """Per-host evidence as HostIO.evidence() builds it ("" this host, REMOTE the other one):
+    raw record files go through the same normalizers; None is an unreadable or absent source."""
+    def rows(normalize, data):
+        return None if data is None else normalize(data)
+    return {"prWatch": {"": rows(digest.normalize_pr_watch, pr), REMOTE: rows(digest.normalize_pr_watch, remote_pr)},
+            "crashes": {"": rows(digest.normalize_crashes, crashes),
+                        REMOTE: rows(digest.normalize_crashes, remote_crashes)},
+            "limitResumes": {"": resumes, REMOTE: remote_resumes},
+            "plannerRecovery": planners or {}}
+
+
 class EvidenceTest(unittest.TestCase):
     def events(self, evidence, units=({"unit": "agents", "ok": True},)):
-        payloads = [agent_payload("agent-error:r1", "agents@mirko@x", "error"),
-                    agent_payload("agent-waiting:r2:p1", "agents@mirko@x", "waiting"),
+        payloads = [agent_payload("agent-error:r1", f"agents@{REMOTE}", "error"),
+                    agent_payload("agent-waiting:r2:p1", f"agents@{REMOTE}", "waiting"),
                     agent_payload("agent-error:l1", "agents", "error"),
                     agent_payload("agent-waiting:l2:2026-10-01T10:00:00Z", "agents", "waiting"),
                     pr_item(917, "draft"), pr_item(918, "draft"), lock_item()]
         merged = {"items": {p["key"]: {"payload": p, "firstSeen": WED_09_05, "lastSeen": WED_10_05, "stale": False}
                             for p in payloads}}
         return digest.history_events({}, merged, list(units), WED_10_05, host=digest.HOST_NAME,
-                                     read_hosts=[digest.HOST_NAME], evidence=evidence)
+                                     read_hosts=[digest.HOST_NAME, REMOTE], evidence=evidence)
+
+    def flags(self, evidence):
+        return {line["key"]: (line["owner"], line["auto"]) for line in self.events(evidence)[1:]}
 
     def test_owner_and_auto_come_from_the_records_at_this_run(self):  # AC-19
-        lines = self.events({"prWatch": {digest.PULL_URL.format(917): {"nudges": {"draft": ["abc"]}, "escalated": False}},
-                             "crashes": {"l1": {"restarts": 2, "escalated": True, "error": "crash SECRET456"}}})
+        lines = self.events(evidence(
+            pr={digest.PULL_URL.format(917): {"nudges": {"draft": ["abc"]}, "escalated": False}}, remote_pr={},
+            crashes={"l1": {"restarts": 2, "escalated": True, "error": "crash SECRET456"}}))
         self.assertEqual({line["key"]: (line["owner"], line["auto"]) for line in lines[1:]}, {
             "agent-error:r1": (None, None), "agent-waiting:r2:p1": (True, None), "agent-error:l1": (True, True),
             "agent-waiting:l2:2026-10-01T10:00:00Z": (True, False), "pr:917:draft": (False, True),
             "pr:918:draft": (False, False), "lock-orphan:TUC-301": (None, None)})
         hosts = {line["key"]: line["host"] for line in lines[1:]}
         self.assertEqual((hosts["agent-error:r1"], hosts["agent-waiting:r2:p1"], hosts["agent-error:l1"], hosts["pr:917:draft"]),
-                         ("mirko@x", "mirko@x", digest.HOST_NAME, None))
+                         (REMOTE, REMOTE, digest.HOST_NAME, None))
         self.assertNotIn("SECRET456", json.dumps(lines))
         self.assertNotIn("secret plan", json.dumps(lines))
 
     def test_unreadable_records_give_unknown(self):  # AC-19
-        lines = self.events({"prWatch": None, "crashes": None})
-        self.assertEqual({line["key"]: (line["owner"], line["auto"]) for line in lines[1:]}, {
+        self.assertEqual(self.flags(evidence()), {
             "agent-error:r1": (None, None), "agent-waiting:r2:p1": (True, None), "agent-error:l1": (None, None),
             "agent-waiting:l2:2026-10-01T10:00:00Z": (True, None), "pr:917:draft": (None, None),
             "pr:918:draft": (None, None), "lock-orphan:TUC-301": (None, None)})
 
     def test_started_limit_resume_credits_automation_others_and_an_unreadable_store_do_not(self):  # TUC-1206
-        def flags(evidence):
-            lines = self.events(evidence)
-            return {line["key"]: (line["owner"], line["auto"]) for line in lines[1:]
-                    if line["key"].startswith("agent-")}
-        started = flags({"prWatch": None, "crashes": {},
-                         "limitResumes": {"pending": {"l1": 1.0}, "started": {"l1"}}})
+        started = self.flags(evidence(crashes={}, resumes={"pending": {"l1": 1.0}, "started": {"l1"}}))
         self.assertEqual(started["agent-error:l1"], (False, True))
         self.assertEqual(started["agent-waiting:l2:2026-10-01T10:00:00Z"], (True, False))
         for schedules in ({"pending": {"l1": 1.0}, "started": set()}, {"pending": {}, "started": set()}):
-            self.assertEqual(flags({"prWatch": None, "crashes": {}, "limitResumes": schedules})["agent-error:l1"],
-                             (False, False))
-        self.assertEqual(flags({"prWatch": None, "crashes": {}, "limitResumes": None})["agent-error:l1"], (False, None))
+            self.assertEqual(self.flags(evidence(crashes={}, resumes=schedules))["agent-error:l1"], (False, False))
+        self.assertEqual(self.flags(evidence(crashes={}, resumes=None))["agent-error:l1"], (False, None))
         # A started schedule is known automation even when the crash record cannot be read.
-        unreadable_crashes = flags({"prWatch": None, "crashes": None,
-                                    "limitResumes": {"pending": {}, "started": {"l1"}}})
+        unreadable_crashes = self.flags(evidence(resumes={"pending": {}, "started": {"l1"}}))
         self.assertEqual(unreadable_crashes["agent-error:l1"], (None, True))
         self.assertEqual(unreadable_crashes["agent-error:r1"], (None, None))  # another host's item
 
+    def test_a_remote_agent_reads_only_its_own_hosts_records(self):  # TUC-1252 AC-2
+        escalated = {"r1": {"restarts": 0, "escalated": True}}
+        completed = {REMOTE: planner_source(completed=[
+            planner_confirmed("proj-1", "run-1", "req-1", "agent-n1", WED_09_05, failed="r1")])}
+        # The crash record escalated the agent; its own host's planner restarted it.
+        found = self.flags(evidence(remote_crashes=escalated, remote_resumes=NO_RESUMES, planners=completed))
+        self.assertEqual(found["agent-error:r1"], (True, True))
+        # The same restart proves automation while the crash records cannot be read.
+        self.assertEqual(self.flags(evidence(remote_resumes=None, planners=completed))["agent-error:r1"], (None, True))
+        self.assertEqual(self.flags(evidence(remote_crashes={"r1": {"restarts": 3}}))["agent-error:r1"], (False, True))
+        self.assertEqual(self.flags(evidence(remote_crashes={}, remote_resumes={"pending": {}, "started": {"r1"}}))
+                         ["agent-error:r1"], (False, True))
+        # Records of the wrong host never credit: this host's crash, resume and planner evidence.
+        elsewhere = evidence(crashes={"r1": {"restarts": 1, "escalated": True}}, resumes={"pending": {}, "started": {"r1"}},
+                             remote_crashes={}, remote_resumes=NO_RESUMES,
+                             planners={"": planner_source(completed=[
+                                 planner_confirmed("proj-1", "run-1", "req-1", "agent-n1", WED_09_05, failed="r1")])})
+        self.assertEqual(self.flags(elsewhere)["agent-error:r1"], (False, False))
+        mirrored = evidence(crashes={}, remote_crashes={"l1": {"restarts": 1, "escalated": True}},
+                            remote_resumes={"pending": {}, "started": {"l1"}})
+        self.assertEqual(self.flags(mirrored)["agent-error:l1"], (False, False))
+
+    def test_pull_request_flags_combine_per_flag_across_hosts(self):  # TUC-1252 AC-3
+        nudged = {digest.PULL_URL.format(917): {"nudges": {"draft": ["abc"]}}}
+        escalated = {digest.PULL_URL.format(917): {"escalated": True}}
+        cases = [
+            (evidence(pr={}, remote_pr=nudged), (False, True), (False, False)),
+            (evidence(pr=None, remote_pr=escalated), (True, None), (None, None)),
+            (evidence(pr=escalated, remote_pr=nudged), (True, True), (False, False)),
+            (evidence(pr={}, remote_pr={}), (False, False), (False, False)),
+            (evidence(pr={}, remote_pr=None), (None, None), (None, None)),
+            # Another repository's pull request 917 never credits tuchel-platform's.
+            (evidence(pr={"https://github.com/other/repo/pull/917": {"escalated": True, "nudges": {"x": ["a"]}}},
+                      remote_pr={}), (False, False), (False, False)),
+        ]
+        for found, pr917, pr918 in cases:
+            with self.subTest(prWatch=found["prWatch"]):
+                lines = self.events(found)
+                keys = [line["key"] for line in lines[1:]]
+                self.assertEqual(len(keys), len(set(keys)))  # one line per item, however many hosts
+                flags = {line["key"]: (line["owner"], line["auto"]) for line in lines[1:]}
+                self.assertEqual((flags["pr:917:draft"], flags["pr:918:draft"]), (pr917, pr918))
+
+    def test_a_pull_request_waiting_on_the_owner_stays_owner_true(self):
+        payload = pr_item(917, "review")
+        payload["group"] = "waiting"
+        self.assertEqual(digest.item_evidence(payload["key"], payload, None, digest.HOST_NAME,
+                                              evidence(pr={}, remote_pr={})), (True, False))
+
     def test_unit_listed_read_and_failed_counts_as_failed(self):
-        lines = self.events({"prWatch": None, "crashes": None},
+        lines = self.events(evidence(),
                             units=[{"unit": "pulls", "ok": True}, {"unit": "pulls", "ok": False, "category": "timeout"}])
         self.assertEqual(lines[0]["units"], {"pulls": False, "pulls/917": True, "pulls/918": True})
 
     def test_the_one_greptile_request_counts_as_automation(self):  # TUC-1208 AC-7, TUC-2427
-        lines = self.events({"prWatch": {digest.PULL_URL.format(917): {"greptile": [{"head": "a" * 40, "at": WED_09_05}]},
-                                         digest.PULL_URL.format(918): {"greptile": []}},
-                             "crashes": {}})
-        found = {line["key"]: (line["owner"], line["auto"]) for line in lines[1:]}
+        found = self.flags(evidence(pr={digest.PULL_URL.format(917): {"greptile": [{"head": "a" * 40, "at": WED_09_05}]},
+                                        digest.PULL_URL.format(918): {"greptile": []}},
+                                    remote_pr={}, crashes={}))
         self.assertEqual((found["pr:917:draft"], found["pr:918:draft"]), ((False, True), (False, False)))
 
 
@@ -2206,7 +2299,8 @@ class PlannerDigestRunTest(RunCase):
         self.io.agent_list = [a, b, c, d, e]
         self.io.targets = ["mac"]
         self.io.error_lines = {agent["id"]: "429 rate limit" for agent in (a, b, c, d, e)}
-        self.io.evidence_data = {"prWatch": None, "crashes": {}, "limitResumes": {"pending": {}, "started": set()}}
+        self.io.evidence_data = {"prWatch": {"": None}, "crashes": {"": {}},
+                                 "limitResumes": {"": {"pending": {}, "started": set()}}}
         self.io.planner_recovery_sources = {
             "": planner_source(
                 pending=[planner_row("proj-1", "run-1", at("2026-09-30T12:05:00Z"), failed=b["id"])],
@@ -2823,6 +2917,180 @@ class ResponsibilitySnapshotTest(unittest.TestCase):
                     stack.enter_context(patch)
                 snapshot = digest.HostIO(sync_repo=False, remotes=False).snapshot()
         self.assertEqual(snapshot["ticketResponsibility"], {"ok": False, "category": "unreadable response"})
+
+
+def pull_record(**fields):
+    return {"headSha": "SECRET", "title": "SECRET", **fields}
+
+
+OWNER_AUTO = {"owner": True, "auto": True}
+NEITHER = {"owner": False, "auto": False}
+
+
+class PluginEvidenceTest(unittest.TestCase):
+    """TUC-1252: the linear-tickets plugin's pull request watch and crash recovery as owner/auto
+    flags, read on each host and carried by its `--agents-json` snapshot."""
+
+    def patches(self, directory):
+        return ResponsibilitySnapshotTest.patches(self, directory) + [
+            mock.patch.object(digest, "PR_WATCH", os.path.join(directory, "pr-watch.json")),
+            mock.patch.object(digest, "CRASHES", os.path.join(directory, "crash-recovery.json")),
+        ]
+
+    def write(self, directory, name, data):
+        with open(os.path.join(directory, name), "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+
+    def test_pull_request_records_reduce_to_flags_and_a_bad_relevant_record_makes_the_source_unknown(self):
+        url = digest.PULL_URL.format
+        self.assertEqual(digest.normalize_pr_watch({
+            url(917): pull_record(escalated=True, nudges={"ci": [{"head": "SECRET", "at": 1}]}),
+            url(918): pull_record(greptile=[]),
+            url(919): pull_record(drops=[{"head": "x"}]),
+            url(920): pull_record(nudges={"ci": []}, actions=[], escalated=False),
+            "https://github.com/other/repo/pull/5": "garbage",
+            "not a url": {"escalated": "yes"},
+        }), {"917": OWNER_AUTO, "918": NEITHER, "919": {"owner": False, "auto": True}, "920": NEITHER})
+        self.assertEqual(digest.normalize_pr_watch({}), {})
+        for bad in ({"escalated": None}, {"escalated": "true"}, {"nudges": []}, {"nudges": {"ci": "x"}},
+                    {"drops": {}}, {"actions": "x"}, {"greptile": None}):
+            self.assertIsNone(digest.normalize_pr_watch({url(1): pull_record(), url(2): bad}), bad)
+        self.assertIsNone(digest.normalize_pr_watch({url(1): "garbage"}))
+        for data in ([], "x", None):
+            self.assertIsNone(digest.normalize_pr_watch(data))
+
+    def test_crash_records_reduce_to_flags_and_any_bad_record_makes_the_source_unknown(self):
+        self.assertEqual(digest.normalize_crashes({
+            "agent-1": {"restarts": 2, "escalated": False, "lastError": "SECRET"},
+            "agent-2": {"restarts": 0, "escalated": True},
+            "agent-3": {"restarts": 0.5},
+            "agent-4": {},
+        }), {"agent-1": {"owner": False, "auto": True}, "agent-2": {"owner": True, "auto": False},
+             "agent-3": {"owner": False, "auto": True}, "agent-4": NEITHER})
+        for bad in ({"restarts": True}, {"restarts": float("nan")}, {"restarts": float("inf")}, {"restarts": -1},
+                    {"restarts": "2"}, {"escalated": None}, {"escalated": 1}, "garbage"):
+            self.assertIsNone(digest.normalize_crashes({"agent-1": {}, "agent-2": bad}), bad)
+        self.assertIsNone(digest.normalize_crashes({"a b": {}}))
+        self.assertIsNone(digest.normalize_crashes({"x" * 257: {}}))
+        for data in ([], "x", None):
+            self.assertIsNone(digest.normalize_crashes(data))
+
+    def test_a_snapshot_component_is_read_strictly_and_stripped_to_two_flags(self):
+        unknown = {"prWatch": None, "crashes": None}
+        for data in (None, [], {}, {"prWatch": {}, "crashes": {}}, {"version": True, "prWatch": {}},
+                     {"version": "1", "prWatch": {}}, {"version": 2, "prWatch": {}}, {"version": 1.0, "prWatch": {}}):
+            self.assertEqual(digest.parse_plugin_evidence(data), unknown, data)
+        self.assertEqual(digest.parse_plugin_evidence({"version": 1, "prWatch": {}, "crashes": {}}),
+                         {"prWatch": {}, "crashes": {}})
+        self.assertEqual(digest.parse_plugin_evidence({"version": 1}), unknown)
+        crashes = {"agent-1": {"owner": False, "auto": True}}
+        for key in ("0", "abc", "12345678901", "-1", "01", " 1"):
+            self.assertEqual(digest.parse_plugin_evidence({"version": 1, "prWatch": {"7": NEITHER, key: NEITHER},
+                                                           "crashes": crashes}),
+                             {"prWatch": None, "crashes": crashes}, key)
+        self.assertEqual(digest.parse_plugin_evidence(
+            {"version": 1, "prWatch": {"7": {"owner": True, "auto": False, "url": "SECRET"}},
+             "crashes": {"agent 1": NEITHER}, "extra": "SECRET"}),
+            {"prWatch": {"7": {"owner": True, "auto": False}}, "crashes": None})
+        for row in ({"owner": 1, "auto": False}, {"owner": True}, {"owner": None, "auto": None}, [True, True], True):
+            self.assertEqual(digest.parse_plugin_evidence({"version": 1, "prWatch": {"7": row}, "crashes": {}}),
+                             {"prWatch": None, "crashes": {}}, row)
+
+    def test_a_snapshot_carries_only_flags_and_the_receiver_reads_them_per_host(self):  # AC-1, AC-5
+        with tempfile.TemporaryDirectory() as sender, tempfile.TemporaryDirectory() as receiving:
+            self.write(sender, "pr-watch.json", {
+                digest.PULL_URL.format(917): pull_record(escalated=True, nudges={"ci": [{"head": "SECRET", "at": 1}]}),
+                digest.PULL_URL.format(918): pull_record(greptile=[]),
+                "https://github.com/other/repo/pull/5": pull_record(escalated=True)})
+            self.write(sender, "crash-recovery.json", {"agent-1": {"restarts": 2, "escalated": False, "lastError": "SECRET"}})
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(sender):
+                    stack.enter_context(patch)
+                text = json.dumps(digest.HostIO(sync_repo=False, remotes=False).snapshot())
+            self.assertNotIn("SECRET", text)
+            snapshot = json.loads(text)
+            self.assertEqual(snapshot["pluginEvidence"], {
+                "version": 1, "prWatch": {"917": OWNER_AUTO, "918": NEITHER},
+                "crashes": {"agent-1": {"owner": False, "auto": True}}})
+            receiver = digest.HostIO(sync_repo=False)
+            receiver._targets = ["mirko@mac", "old@mini", "down@x"]
+            receiver._remotes = [{**snapshot, "_host": "mirko@mac"}, {"_host": "old@mini", "agents": []}]
+            receiver._unreachable = {"down@x": "timeout"}
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(receiving):
+                    stack.enter_context(patch)
+                found = receiver.evidence()
+        self.assertEqual(found["prWatch"], {"": None, "mirko@mac": {"917": OWNER_AUTO, "918": NEITHER},
+                                            "old@mini": None, "down@x": None})
+        self.assertEqual(found["crashes"], {"": None, "mirko@mac": {"agent-1": {"owner": False, "auto": True}},
+                                            "old@mini": None, "down@x": None})
+        self.assertEqual(found["limitResumes"], {"": {"pending": {}, "started": set()},
+                                                 "mirko@mac": {"pending": {}, "started": set()},
+                                                 "old@mini": None, "down@x": None})
+
+    def test_one_unreadable_record_file_leaves_the_other_known(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "pr-watch.json", {digest.PULL_URL.format(917): pull_record(escalated=True)})
+            self.write(tmp, "crash-recovery.json", "{")
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(tmp):
+                    stack.enter_context(patch)
+                found = digest.HostIO(sync_repo=False, remotes=False).evidence()
+        self.assertEqual((found["prWatch"], found["crashes"]), ({"": {"917": {"owner": True, "auto": False}}}, {"": None}))
+
+    def test_one_run_reads_the_record_files_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "pr-watch.json", {digest.PULL_URL.format(917): pull_record(escalated=True)})
+            self.write(tmp, "crash-recovery.json", {})
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(tmp):
+                    stack.enter_context(patch)
+                host = digest.HostIO(sync_repo=False, remotes=False)
+                first = host.plugin_evidence()
+                os.remove(os.path.join(tmp, "pr-watch.json"))
+                os.remove(os.path.join(tmp, "crash-recovery.json"))
+                self.assertEqual(host.plugin_evidence(), first)
+                found = host.evidence()
+        self.assertEqual(first, {"prWatch": {"917": {"owner": True, "auto": False}}, "crashes": {}})
+        self.assertEqual((found["prWatch"][""], found["crashes"][""]), (first["prWatch"], {}))
+
+    def test_a_snapshot_whose_agent_read_fails_still_carries_the_flags(self):  # AC-6
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "crash-recovery.json", {"agent-1": {"restarts": 1}})
+            with contextlib.ExitStack() as stack:
+                for patch in self.patches(tmp):
+                    stack.enter_context(patch)
+                stack.enter_context(mock.patch.object(digest.HostIO, "agents", side_effect=TimeoutError()))
+                snapshot = digest.HostIO(sync_repo=False, remotes=False).snapshot()
+        self.assertEqual(snapshot["agentSource"], {"ok": False, "category": "timeout"})
+        self.assertEqual(snapshot["pluginEvidence"],
+                         {"version": 1, "prWatch": None, "crashes": {"agent-1": {"owner": False, "auto": True}}})
+
+
+class PluginEvidenceHistoryTest(RunCase):
+    def test_flags_reach_new_lines_and_older_lines_keep_their_bytes(self):  # AC-3, AC-5
+        os.makedirs(self.history)
+        older = {"history.jsonl": json.dumps({"t": "2026-09-29T09:05:00Z", "event": "opened", "key": "pr:917:check-failed",
+                                              "owner": None, "auto": None}) + "\n",
+                 "history-2026-08.jsonl": json.dumps({"t": "2026-08-31T09:05:00Z", "event": "run"}) + "\n"}
+        for name, text in older.items():
+            with open(os.path.join(self.history, name), "w") as f:
+                f.write(text)
+        self.io.targets = ["mirko@mac"]
+        self.io.evidence_data = {"prWatch": {"": {"917": OWNER_AUTO}, "mirko@mac": None},
+                                 "crashes": {"": {}, "mirko@mac": None},
+                                 "limitResumes": {"": {"pending": {}, "started": set()}, "mirko@mac": None}}
+        self.io.repo_items = [pr_item(917), pr_item(918)]
+        self.assertEqual(self.run_at(WED_10_05), 0)
+        for name, text in older.items():
+            with open(os.path.join(self.history, name)) as f:
+                written = f.read()
+            self.assertTrue(written.startswith(text), name)
+        with open(os.path.join(self.history, "history-2026-08.jsonl")) as f:
+            self.assertEqual(f.read(), older["history-2026-08.jsonl"])
+        lines = read_lines(os.path.join(self.history, "history.jsonl"))[1:]
+        flags = {line["key"]: (line["owner"], line["auto"]) for line in lines if line["event"] == "opened"}
+        self.assertEqual(flags, {"pr:917:check-failed": (True, True), "pr:918:check-failed": (None, None)})
 
 
 if __name__ == "__main__":
