@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# omp-auto-update: daily stable omp update for agents-hh (auth-broker host), server087 and the
+# Mac (broker clients). The same file runs on all three; the role comes from the host:
+# Linux with omp-auth-broker.service enabled = broker host, other Linux = client, Darwin = Mac.
+#
+# agents-hh (broker host; systemd user timer omp-auto-update.timer, 05:00):
+#   check -> back up config.yml, agent.db (the broker's credential vault) and the binary
+#   -> `omp update` -> model smoke test -> restart omp-auth-broker -> the broker reports the new
+#   version and as many subscription accounts as before -> smoke test again.
+#   Any failure puts the previous binary back and restarts the broker on it. agent.db is never
+#   restored automatically: the broker rotates refresh tokens, so an older copy can hold tokens
+#   that no longer work; the backup is for manual recovery only.
+# server087 (Linux client; systemd user timer, 05:00) and Mac (launchd sh.paseo.omp-auto-update,
+#   08:00 or at the next wake): update only once the broker already runs the target version
+#   (broker host first), then `omp update` -> broker status + model smoke test. On Linux a failed
+#   update puts the previous binary back; on the Mac Homebrew keeps the old keg.
+#   The Mac notifies about its own failures and failed agents-hh runs (read over SSH).
+# Paseo and running agents are never restarted: running omp processes keep their version, new
+# agents start on the new one.
+# State: ~/.paseo/omp-update/{update.log,status.json,backups/}.
+set -uo pipefail
+
+BROKER=http://100.68.165.103:8765
+SERVER=mirko@agents-hh
+DIR=$HOME/.paseo/omp-update
+BACKUPS=$DIR/backups
+KEEP=3
+FROM=
+TARGET=
+
+case "$(uname -s)" in
+  Linux)
+    export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+    if systemctl --user is-enabled --quiet omp-auth-broker.service 2>/dev/null; then ROLE=server; else ROLE=client; fi ;;
+  Darwin) ROLE=mac; export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ;;
+  *) echo "unsupported host" >&2; exit 2 ;;
+esac
+mkdir -p "$BACKUPS"
+chmod 700 "$DIR" "$BACKUPS"
+cd /tmp || exit 2
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$DIR/update.log" >&2; }
+
+# status <ok|updated|skipped|failed> <message>
+status() {
+  python3 - "$DIR/status.json" "$1" "$2" "$FROM" "$TARGET" <<'EOF'
+import datetime, json, os, sys
+path, result, message, frm, target = sys.argv[1:]
+entry = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+         "result": result, "message": message, "from": frm or None, "target": target or None}
+with open(path + ".tmp", "w") as f:
+    json.dump(entry, f, indent=2)
+os.replace(path + ".tmp", path)
+EOF
+}
+
+notify() {
+  [ "$ROLE" = mac ] || return 0
+  osascript -e "display notification \"$(printf '%s' "$1" | tr '"\\' "''")\" with title \"omp auto-update\"" >/dev/null 2>&1 || true
+}
+
+fail() { log "FAILED: $*"; status failed "$*"; notify "$ROLE: $*"; exit 1; }
+
+version() { omp --version 2>/dev/null | sed -n 's#^omp/##p'; }
+
+# newer A B: A is a higher version than B.
+newer() {
+  python3 -c 'import re, sys
+v = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)' "$1" "$2"
+}
+
+broker_version() {
+  curl -fsS -m 10 "$BROKER/v1/healthz" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+}
+
+# Subscription accounts the broker reports usage for (Claude + Codex).
+accounts() {
+  curl -fsS -m 60 -H "Authorization: Bearer $(cat "$HOME/.omp/auth-broker.token")" "$BROKER/v1/usage" |
+    python3 -c 'import json, sys
+print(sum(1 for r in json.load(sys.stdin)["reports"] if r["provider"] in ("anthropic", "openai-codex")))'
+}
+
+# One short prompt on the pay-per-use DeepSeek key, so no subscription quota is spent.
+smoke() {
+  local out
+  out=$(omp -p --no-session --max-time=180 --model deepseek/deepseek-flash "Reply with exactly: ok" 2>&1 | tail -n 5)
+  if printf '%s\n' "$out" | grep -qx 'ok'; then return 0; fi
+  log "smoke test output: $(printf '%s' "$out" | tr '\n' ' ')"
+  return 1
+}
+
+# Sets TARGET to the newer stable version, or leaves it empty when up to date.
+check() {
+  local out
+  out=$(omp update --check 2>&1) || fail "update check failed: $(printf '%s\n' "$out" | tail -n 1)"
+  TARGET=$(printf '%s\n' "$out" | grep -o 'New version available: [0-9][0-9.]*' | sed 's/.*: //')
+}
+
+backup() {
+  local dir="$BACKUPS/$(date -u +%Y%m%dT%H%M%SZ)-$FROM"
+  mkdir -m 700 "$dir" &&
+    cp -p "$HOME/.omp/agent/config.yml" "$dir/" &&
+    sqlite3 "$HOME/.omp/agent/agent.db" ".backup '$dir/agent.db'" &&
+    chmod 600 "$dir/agent.db" || fail "backup to $dir failed"
+  ls -1dt "$BACKUPS"/*/ | tail -n +$((KEEP + 1)) | while read -r old; do rm -rf "$old"; done
+  printf '%s\n' "$dir"
+}
+
+wait_broker() {
+  local want=$1 i got=
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    got=$(broker_version 2>/dev/null) && [ "$got" = "$want" ] && return 0
+    sleep 5
+  done
+  log "broker reports '${got:-nothing}', expected $want"
+  return 1
+}
+
+# ---------------------------------------------------------------- broker host (agents-hh)
+
+rollback() {
+  local dir=$1 reason=$2 bin=$HOME/.local/bin/omp
+  log "rolling back to $FROM: $reason"
+  if ! { cp -p "$dir/omp" "$bin.rollback" && mv -f "$bin.rollback" "$bin"; }; then
+    fail "$reason; ROLLBACK FAILED: binary not restored (backup $dir/omp)"
+  fi
+  if [ "$(broker_version 2>/dev/null)" != "$FROM" ]; then
+    systemctl --user restart omp-auth-broker
+    wait_broker "$FROM" || fail "$reason; rolled back to $FROM, but the broker is not healthy on it (journalctl --user -u omp-auth-broker)"
+  fi
+  fail "$reason; rolled back to $FROM"
+}
+
+server() {
+  FROM=$(version)
+  [ -n "$FROM" ] || fail "omp --version failed"
+  check
+  if [ -z "$TARGET" ]; then status ok "up to date at $FROM"; log "up to date at $FROM"; return; fi
+  log "updating $FROM -> $TARGET"
+  local before after dir i
+  before=$(accounts) || fail "broker usage unreadable before the update"
+  dir=$(backup) || exit 1
+  cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
+  omp update >>"$DIR/update.log" 2>&1 || rollback "$dir" "omp update failed"
+  [ "$(version)" = "$TARGET" ] || rollback "$dir" "installed version is '$(version)', expected $TARGET"
+  smoke || rollback "$dir" "model smoke test failed on $TARGET before the broker restart"
+  systemctl --user restart omp-auth-broker || rollback "$dir" "broker restart failed"
+  wait_broker "$TARGET" || rollback "$dir" "broker did not come up on $TARGET"
+  after=
+  for i in 1 2 3 4 5 6; do
+    after=$(accounts 2>/dev/null) && [ "$after" -ge "$before" ] && break
+    sleep 10
+  done
+  [ -n "$after" ] && [ "$after" -ge "$before" ] ||
+    rollback "$dir" "broker on $TARGET reports ${after:-no} subscription accounts, $before before"
+  smoke || rollback "$dir" "model smoke test failed after the broker restart"
+  status updated "updated $FROM -> $TARGET; broker on $TARGET with $after subscription accounts; backup $dir"
+  log "updated $FROM -> $TARGET ($after accounts)"
+}
+
+# ---------------------------------------------------------------- clients (server087, Mac)
+
+# Notify once per failed agents-hh run.
+report_server() {
+  local remote seen
+  remote=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SERVER" cat .paseo/omp-update/status.json 2>/dev/null) || {
+    log "agents-hh update status unreadable over SSH"
+    return 0
+  }
+  seen=$(cat "$DIR/server-notified" 2>/dev/null || true)
+  printf '%s' "$remote" | python3 -c 'import json, sys
+s = json.load(sys.stdin)
+if s.get("result") == "failed" and s.get("at") != sys.argv[1]:
+    print(s["at"]); print(s.get("message", ""))' "$seen" | {
+    read -r at || return 0
+    read -r message
+    notify "agents-hh: $message"
+    log "agents-hh update failed at $at: $message"
+    printf '%s\n' "$at" >"$DIR/server-notified"
+  }
+}
+
+client() {
+  FROM=$(version)
+  [ -n "$FROM" ] || fail "omp --version failed"
+  check
+  if [ -z "$TARGET" ]; then status ok "up to date at $FROM"; log "up to date at $FROM"; return; fi
+  local bv now dir
+  bv=$(broker_version) || fail "auth broker $BROKER unreachable"
+  if newer "$TARGET" "$bv"; then
+    status skipped "waiting for agents-hh (broker on $bv) to update to $TARGET first"
+    log "skipped: broker on $bv, target $TARGET"
+    return
+  fi
+  log "updating $FROM -> $TARGET"
+  dir=$(backup) || exit 1
+  if [ "$ROLE" = client ]; then
+    cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
+    omp update >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "omp update failed"
+    [ "$(version)" = "$TARGET" ] || client_rollback "$dir" "installed version is '$(version)', expected $TARGET"
+    omp auth-broker status >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "broker unreachable from omp $TARGET"
+    smoke || client_rollback "$dir" "model smoke test failed on $TARGET"
+    status updated "updated $FROM -> $TARGET"
+    log "updated $FROM -> $TARGET"
+    return
+  fi
+  HOMEBREW_NO_INSTALL_CLEANUP=1 omp update >>"$DIR/update.log" 2>&1 ||
+    fail "omp update (Homebrew) failed; see $DIR/update.log"
+  now=$(version)
+  if [ "$now" != "$TARGET" ]; then
+    if [ -n "$now" ] && ! newer "$now" "$TARGET"; then
+      status skipped "Homebrew installed ${now}; $TARGET not in the tap yet"
+      log "Homebrew installed $now, target $TARGET"
+      return
+    fi
+    fail "installed version is '$now', expected $TARGET"
+  fi
+  omp auth-broker status >>"$DIR/update.log" 2>&1 || fail "broker unreachable from omp $TARGET"
+  smoke || fail "model smoke test failed on $TARGET (previous keg kept: brew list --versions omp)"
+  status updated "updated $FROM -> $TARGET"
+  log "updated $FROM -> $TARGET"
+}
+
+client_rollback() {
+  local dir=$1 reason=$2 bin=$HOME/.local/bin/omp
+  log "rolling back to $FROM: $reason"
+  { cp -p "$dir/omp" "$bin.rollback" && mv -f "$bin.rollback" "$bin"; } ||
+    fail "$reason; ROLLBACK FAILED: binary not restored (backup $dir/omp)"
+  fail "$reason; rolled back to $FROM"
+}
+
+mac() {
+  report_server
+  client
+}
+
+"$ROLE"
