@@ -15,26 +15,55 @@
 #   (broker host first), then `omp update` -> broker status + model smoke test. On Linux a failed
 #   update puts the previous binary back; on the Mac Homebrew keeps the old keg.
 #   The Mac notifies about its own failures and failed agents-hh runs (read over SSH).
+# Planning gate (TUC-3654): before and after `omp update` the script runs
+#   node <paseo-plugins>/linear-tickets/scripts/planning-smoke.mjs --omp <omp>
+# (exit 0 pass, 1 fail, anything else or no node/omp/script = unknown). Only a pass before the
+# update followed by no pass after it counts as broken by the update: the update is rolled back
+# like a failed model smoke test (Mac: fails, Homebrew keeps the old keg) and the restored binary
+# is checked again. A failing or unknown baseline never blocks an update. The before/after
+# results go into the `updated` status message. `omp-auto-update --gate-check` runs the check
+# once on the current binary and prints `<pass|fail|unknown>: <why> (omp, node, script paths)`,
+# without updating anything.
 # Paseo and running agents are never restarted: running omp processes keep their version, new
 # agents start on the new one.
 # State: ~/.paseo/omp-update/{update.log,status.json,backups/}.
+# Overrides (tests): OMP_AUTO_UPDATE_ROLE, OMP_AUTO_UPDATE_PATH, OMP_AUTO_UPDATE_NODE, OMP_BROKER,
+# PASEO_PLUGINS_DIR.
 set -uo pipefail
-
-BROKER=http://100.68.165.103:8765
+BROKER=${OMP_BROKER:-http://100.68.165.103:8765}
 SERVER=mirko@agents-hh
 DIR=$HOME/.paseo/omp-update
 BACKUPS=$DIR/backups
 KEEP=3
 FROM=
 TARGET=
+BASE=
+BASE_WHY=
+POST_FAILED=
 
 case "$(uname -s)" in
-  Linux)
-    export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-    if systemctl --user is-enabled --quiet omp-auth-broker.service 2>/dev/null; then ROLE=server; else ROLE=client; fi ;;
-  Darwin) ROLE=mac; export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ;;
+  Linux) FIXED_PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin ;;
+  Darwin) FIXED_PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ;;
   *) echo "unsupported host" >&2; exit 2 ;;
 esac
+export PATH=${OMP_AUTO_UPDATE_PATH:-$FIXED_PATH}
+ROLE=${OMP_AUTO_UPDATE_ROLE:-}
+if [ -z "$ROLE" ]; then
+  if [ "$(uname -s)" = Darwin ]; then ROLE=mac
+  elif systemctl --user is-enabled --quiet omp-auth-broker.service 2>/dev/null; then ROLE=server
+  else ROLE=client
+  fi
+fi
+
+OMP_BIN=$(command -v omp || true)
+# node is not on the fixed PATH on agents-hh (mise); the timer has no login shell.
+NODE=${OMP_AUTO_UPDATE_NODE:-$(command -v node || true)}
+if [ -z "$NODE" ]; then
+  for candidate in "$HOME/.local/share/mise/shims/node" /opt/homebrew/bin/node; do
+    if [ -x "$candidate" ]; then NODE=$candidate; break; fi
+  done
+fi
+SMOKE=${PASEO_PLUGINS_DIR:-$HOME/dev/paseo-plugins}/linear-tickets/scripts/planning-smoke.mjs
 mkdir -p "$BACKUPS"
 chmod 700 "$DIR" "$BACKUPS"
 cd /tmp || exit 2
@@ -107,6 +136,34 @@ backup() {
   printf '%s\n' "$dir"
 }
 
+# planning_check: runs the planning smoke check on the current binary. Sets GATE to
+# pass|fail|unknown and GATE_WHY to its reason; never fails itself.
+planning_check() {
+  local out rc
+  GATE=unknown
+  if [ -z "$NODE" ]; then GATE_WHY="cannot run: no node"; return 0; fi
+  if [ -z "$OMP_BIN" ]; then GATE_WHY="cannot run: no omp"; return 0; fi
+  if [ ! -f "$SMOKE" ]; then GATE_WHY="cannot run: no planning-smoke.mjs at $SMOKE"; return 0; fi
+  out=$("$NODE" "$SMOKE" --omp "$OMP_BIN" 2>&1)
+  rc=$?
+  printf '%s\n' "$out" >>"$DIR/update.log"
+  GATE_WHY="exit $rc: $(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+  case $rc in
+    0) GATE=pass ;;
+    1) GATE=fail ;;
+  esac
+  return 0
+}
+
+# post_gate: after the update passed its own checks. True when the planning check broke on the
+# new binary (it passed before); sets POST_FAILED so the rollback checks the restored binary.
+post_gate() {
+  planning_check
+  log "planning gate: before $BASE ($BASE_WHY), after $GATE ($GATE_WHY)"
+  [ "$BASE" = pass ] && [ "$GATE" != pass ] || return 1
+  POST_FAILED=1
+}
+
 wait_broker() {
   local want=$1 i got=
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -115,6 +172,14 @@ wait_broker() {
   done
   log "broker reports '${got:-nothing}', expected $want"
   return 1
+}
+
+# restored_check: after a rollback caused by the planning gate, checks the restored binary and
+# appends a failure to the caller's `reason` (dynamic scope: rollback, client_rollback).
+restored_check() {
+  [ -n "$POST_FAILED" ] || return 0
+  planning_check
+  [ "$GATE" = pass ] || reason="$reason; restored check failed: $GATE_WHY"
 }
 
 # ---------------------------------------------------------------- broker host (agents-hh)
@@ -129,6 +194,7 @@ rollback() {
     systemctl --user restart omp-auth-broker
     wait_broker "$FROM" || fail "$reason; rolled back to $FROM, but the broker is not healthy on it (journalctl --user -u omp-auth-broker)"
   fi
+  restored_check
   fail "$reason; rolled back to $FROM"
 }
 
@@ -142,9 +208,11 @@ server() {
   before=$(accounts) || fail "broker usage unreadable before the update"
   dir=$(backup) || exit 1
   cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
+  planning_check; BASE=$GATE; BASE_WHY=$GATE_WHY
   omp update >>"$DIR/update.log" 2>&1 || rollback "$dir" "omp update failed"
   [ "$(version)" = "$TARGET" ] || rollback "$dir" "installed version is '$(version)', expected $TARGET"
   smoke || rollback "$dir" "model smoke test failed on $TARGET before the broker restart"
+  if post_gate; then rollback "$dir" "planning smoke check failed on $TARGET: $GATE_WHY"; fi
   systemctl --user restart omp-auth-broker || rollback "$dir" "broker restart failed"
   wait_broker "$TARGET" || rollback "$dir" "broker did not come up on $TARGET"
   after=
@@ -155,7 +223,7 @@ server() {
   [ -n "$after" ] && [ "$after" -ge "$before" ] ||
     rollback "$dir" "broker on $TARGET reports ${after:-no} subscription accounts, $before before"
   smoke || rollback "$dir" "model smoke test failed after the broker restart"
-  status updated "updated $FROM -> $TARGET; broker on $TARGET with $after subscription accounts; backup $dir"
+  status updated "updated $FROM -> $TARGET; broker on $TARGET with $after subscription accounts; backup $dir; planning gate: before $BASE ($BASE_WHY), after $GATE"
   log "updated $FROM -> $TARGET ($after accounts)"
 }
 
@@ -195,13 +263,15 @@ client() {
   fi
   log "updating $FROM -> $TARGET"
   dir=$(backup) || exit 1
+  planning_check; BASE=$GATE; BASE_WHY=$GATE_WHY
   if [ "$ROLE" = client ]; then
     cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
     omp update >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "omp update failed"
     [ "$(version)" = "$TARGET" ] || client_rollback "$dir" "installed version is '$(version)', expected $TARGET"
     omp auth-broker status >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "broker unreachable from omp $TARGET"
     smoke || client_rollback "$dir" "model smoke test failed on $TARGET"
-    status updated "updated $FROM -> $TARGET"
+    if post_gate; then client_rollback "$dir" "planning smoke check failed on $TARGET: $GATE_WHY"; fi
+    status updated "updated $FROM -> $TARGET; planning gate: before $BASE ($BASE_WHY), after $GATE"
     log "updated $FROM -> $TARGET"
     return
   fi
@@ -218,7 +288,10 @@ client() {
   fi
   omp auth-broker status >>"$DIR/update.log" 2>&1 || fail "broker unreachable from omp $TARGET"
   smoke || fail "model smoke test failed on $TARGET (previous keg kept: brew list --versions omp)"
-  status updated "updated $FROM -> $TARGET"
+  if post_gate; then
+    fail "planning smoke check failed on $TARGET: $GATE_WHY (previous keg kept: brew list --versions omp)"
+  fi
+  status updated "updated $FROM -> $TARGET; planning gate: before $BASE ($BASE_WHY), after $GATE"
   log "updated $FROM -> $TARGET"
 }
 
@@ -227,6 +300,7 @@ client_rollback() {
   log "rolling back to $FROM: $reason"
   { cp -p "$dir/omp" "$bin.rollback" && mv -f "$bin.rollback" "$bin"; } ||
     fail "$reason; ROLLBACK FAILED: binary not restored (backup $dir/omp)"
+  restored_check
   fail "$reason; rolled back to $FROM"
 }
 
@@ -234,5 +308,11 @@ mac() {
   report_server
   client
 }
+
+if [ "${1:-}" = --gate-check ]; then
+  planning_check
+  printf '%s: %s (omp %s, node %s, script %s)\n' "$GATE" "$GATE_WHY" "${OMP_BIN:-none}" "${NODE:-none}" "$SMOKE"
+  exit 0
+fi
 
 "$ROLE"
