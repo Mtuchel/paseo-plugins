@@ -3112,6 +3112,20 @@ plugin checks each open review's server; after two failed checks it removes that
 `tailscale serve` route and marks the review closed. Only ports recorded there are ever turned
 off. When `:8444` cannot be published, the per-review link is posted as before.
 
+**Allowed host names.** Plannotator 0.29.6 and later answers only Host names it knows (loopback
+and those in `PLANNOTATOR_ALLOWED_HOSTS`); anything else gets “Plannotator refused this request:
+the hostname … is not one this session answers on”. Review links keep this host's MagicDNS name
+as Host through `tailscale serve` and the proxy, so the plugin sets `PLANNOTATOR_ALLOWED_HOSTS`
+for every agent session that gets the review hook, and for the parked-plan host, to
+`<machine>.<tailnet>.ts.net` as `tailscale status` reports it. A value already set on the daemon
+or the agent is kept and the name is appended; a list containing `*` or the name stays as it is.
+Without a tailnet name nothing is added. Plannotator reads the variable when its server starts:
+an agent session that was opened before the plugin set it keeps refusing until it is opened again
+(a restart or resume of the agent); the parked-plan host is replaced once and serves its plans
+again on the same ports. Side effect: with the variable set, Plannotator no longer treats a
+browser on the host itself as the machine's own reader, so the local page loses the documents
+and Files sidebar outside the plan's project roots, as tailnet visitors already do.
+
 **Compressed reviews.** Plannotator serves its review page as one ~25 MB uncompressed file. A
 phone outside the Mac's network reaches the Mac through a Tailscale relay, where a transfer that
 size breaks off (Safari: "network connection lost"). Each review's tailnet route therefore points

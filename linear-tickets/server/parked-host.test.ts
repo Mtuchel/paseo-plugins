@@ -8,7 +8,8 @@ import { locateHost, parkedPaths, PlannotatorHost, type ParkedPlan } from "./par
 
 // The central host for real (Bun, plannotator-host-source.ts), with a stand-in for Plannotator's
 // plan server: it binds PLANNOTATOR_PORT as Plannotator does, answers GET with its plan and the
-// serving process, and takes a decision on POST /decide.
+// serving process (GET /allowed-hosts: the PLANNOTATOR_ALLOWED_HOSTS it runs with), and takes a
+// decision on POST /decide.
 const PLAN_SERVER = String.raw`import { createServer } from "node:http";
 export async function startPlanReviewServer(options) {
   const listeners = [];
@@ -19,6 +20,7 @@ export async function startPlanReviewServer(options) {
       req.on("end", () => { for (const listener of listeners) listener(JSON.parse(body)); res.end("{}"); });
       return;
     }
+    if (req.url === "/allowed-hosts") { res.end(JSON.stringify({ allowed: process.env.PLANNOTATOR_ALLOWED_HOSTS ?? null })); return; }
     res.end(JSON.stringify({ plan: options.plan, pid: process.pid }));
   });
   const port = Number(process.env.PLANNOTATOR_PORT || 0);
@@ -79,8 +81,8 @@ renameSync(join(events, "." + name + ".tmp"), join(events, name));
     return state && typeof state === "object" && "pid" in state && typeof state.pid === "number" ? state.pid : 0;
   };
   const hosts: PlannotatorHost[] = [];
-  const host = () => {
-    const created = new PlannotatorHost(paths, () => found, TIMINGS);
+  const host = (tailnet: string | null = null) => {
+    const created = new PlannotatorHost(paths, () => found, TIMINGS, async () => tailnet);
     hosts.push(created);
     return created;
   };
@@ -112,7 +114,10 @@ renameSync(join(events, "." + name + ".tmp"), join(events, name));
   const answer = async (url: string) => {
     try { return await (await fetch(url, { signal: AbortSignal.timeout(1_000) })).json() as { plan: string; pid: number }; } catch { return null; }
   };
-  return { found, paths, host, hostPid, park, opened, decided, journal, answer };
+  const allowedHosts = async (url: string) => {
+    try { return (await (await fetch(new URL("/allowed-hosts", url), { signal: AbortSignal.timeout(1_000) })).json() as { allowed: string | null }).allowed; } catch { return undefined; }
+  };
+  return { found, paths, host, hostPid, park, opened, decided, journal, answer, allowedHosts };
 }
 
 test("a plugin reload keeps the host and its reviews; a restarted host serves each plan again on its port, except one whose decision is still queued", async (t) => {
@@ -226,4 +231,28 @@ test("a host whose plugin is gone stops by itself", async (t) => {
   assert.doesNotThrow(() => process.kill(pid, 0), "the plugin's heartbeat keeps it running");
   plugin.stop();
   await until("the host to exit", async () => { try { process.kill(pid, 0); return false; } catch { return true; } });
+});
+
+// Review pages reach a parked plan through `tailscale serve`, under this host's MagicDNS name, and
+// Plannotator refuses a Host it does not know.
+test("the host's plan servers allow this host's tailnet name; a host started without it is replaced", async (t) => {
+  const { found, host, hostPid, park, opened, allowedHosts } = await setup(t);
+  if (!found) return t.skip("needs Bun");
+  delete process.env.PLANNOTATOR_ALLOWED_HOSTS;
+  await park("issue-a", "agent-a");
+  const first = host(null);
+  await first.start();
+  const [review] = await until("the review", async () => { const all = await opened(); return all.length === 1 && all; });
+  const pid = await until("the host's heartbeat", () => hostPid().catch(() => 0));
+  assert.equal(await allowedHosts(review.url), null, "no tailnet name, nothing extra allowed");
+
+  // The next plugin run knows the tailnet name: the host running without it is replaced, and the
+  // plan comes back on its address with the name added to the daemon's own allowlist.
+  first.stop();
+  process.env.PLANNOTATOR_ALLOWED_HOSTS = "proxy.example.com";
+  const second = host("agents-hh.tail5efd6b.ts.net");
+  await second.start();
+  await until("a new host", async () => { const now = await hostPid().catch(() => pid); return now !== pid && now; });
+  await until("the plan served again", async () => (await opened()).length >= 2);
+  assert.equal(await until("the new server", () => allowedHosts(review.url)), "proxy.example.com,agents-hh.tail5efd6b.ts.net");
 });

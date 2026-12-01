@@ -34,7 +34,7 @@ import { ReviewLinks } from "./server/review-links";
 import { RepairExclusion } from "./server/repair-exclusion";
 import { ResponsibilityCheck, ResponsibilityStore } from "./server/responsibility";
 import { ensureBackendSecret } from "./server/inbox-transport";
-import { tailnetOrigin } from "./server/tailscale";
+import { tailnetName, tailnetOrigin } from "./server/tailscale";
 import { BrowserDecisionInbox } from "./server/decision-inbox";
 import { BoardInbox } from "./server/board-inbox";
 import { BoardInsides, collectBoardFacts } from "./server/board-facts";
@@ -513,7 +513,14 @@ export default function contribute(server: PluginServerContext) {
   reviewLinks.useExclusion(exclusion);
   // Plans that need the owner are parked and served by one central Plannotator host, so their
   // agents are retired instead of holding a slot until the owner decides (README, "Parked plans").
-  const plannotatorHost = new PlannotatorHost();
+  // Review links reach Plannotator under this host's MagicDNS name, read once per plugin run (a
+  // failed read is tried again on the next use).
+  let tailnetNameRead: Promise<string | null> | null = null;
+  const tailnetHost = () => tailnetNameRead ??= tailnetName().then((name) => {
+    if (!name) tailnetNameRead = null;
+    return name;
+  });
+  const plannotatorHost = new PlannotatorHost(undefined, undefined, undefined, tailnetHost);
   const parking = {
     plans: new ParkedPlans(),
     available: () => plannotatorHost.available(),
@@ -816,7 +823,7 @@ export default function contribute(server: PluginServerContext) {
   server.on("agent.archived", (event, { paseo }) => { paseo = daemonUsage.meter(paseo); agentDirectory.invalidate(); return asCaller("writeback.archived", () => writeback.archived(event, paseo)); });
   server.on("agent.created", (_event, { paseo }) => { paseo = daemonUsage.meter(paseo); agentDirectory.invalidate(); attach(paseo); asCaller("state-labels", () => stateLabels.soon()); wakeComments(); });
   server.on("workspace.created", (_event, { paseo }) => { paseo = daemonUsage.meter(paseo); attach(paseo); asCaller("state-labels", () => stateLabels.soon()); wakeComments(); });
-  server.before("agent.session_open", sessionPrepare({ attach, plannotator: plannotatorHook, envs: agentEnvs }));
+  server.before("agent.session_open", sessionPrepare({ attach, plannotator: plannotatorHook, tailnet: tailnetHost, envs: agentEnvs }));
   server.handle(statusRpc, (_input, { paseo }) => { attach(daemonUsage.meter(paseo)); return linear.status(); });
   server.handle(dispatchStatusRpc, async (_input, { paseo }) => {
     attach(daemonUsage.meter(paseo));
