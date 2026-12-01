@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { mappedBaseBranch, mappingKey, mappingLabel, resolveMapping, MAX_PROJECT_MAPPINGS } from "../shared/mapping";
+import { mappedBaseBranch, mappingKey, mappingLabel, resolveMapping, savedMapping, MAX_PROJECT_MAPPINGS } from "../shared/mapping";
 import { Settings } from "./settings";
 
 const projects = [
@@ -33,6 +33,17 @@ test("name matching is case-insensitive, unique-only, and never applies to team 
   assert.equal(resolveMapping(source("lp-3", "claude"), {}, projects), null);
   assert.equal(resolveMapping(source("lp-4", "Unknown"), {}, projects), null);
   assert.equal(resolveMapping(source(null, "paseo-ops"), {}, projects), null);
+});
+
+test("a launch uses the Linear project's saved mapping and the team's only for tickets without a project", () => {
+  const team = { projectId: "p-platform", label: "TH1337 (no project)" };
+  const own = { projectId: "p-erp", label: "SAP+ ERP" };
+  const mappings = { "team:team-1": team, "project:lp-1": own };
+  assert.equal(savedMapping({ projectId: "lp-1", teamId: "team-1" }, mappings), own);
+  assert.equal(savedMapping({ projectId: null, teamId: "team-1" }, mappings), team);
+  // An unmapped project never opens in the team's repository.
+  assert.equal(savedMapping({ projectId: "lp-2", teamId: "team-1" }, mappings), undefined);
+  assert.equal(savedMapping({ projectId: null, teamId: null }, mappings), undefined);
 });
 
 test("a ticket starts from its saved branch while it exists, otherwise the repo default", () => {
