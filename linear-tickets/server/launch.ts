@@ -403,7 +403,7 @@ export class Launcher {
   // (plannotator.ts).
   private async launchPlanner(input: PlannerStart, paseo: PaseoApi, settings: PluginSettings, onCreate: () => void): Promise<Result> {
     const mapping = savedMapping({ projectId: input.linearProjectId, teamId: input.teamId }, settings.projectMappings);
-    if (!mapping) throw new SetupError(`No Paseo project is mapped to ${input.projectName} or its team. Start one agent from the Linear tickets sidebar (that saves the mapping), then Plan starts the run again.`);
+    if (!mapping) throw new SetupError(`No Paseo project is mapped to ${input.projectName}. Start one agent for one of its tickets from the Linear tickets sidebar (that saves the mapping), then Plan starts the run again.`);
     const preference = settings.lastProvider ? settings.launchPreferences[settings.lastProvider] : undefined;
     if (!preference) throw new SetupError("No provider has been chosen on this host yet. Start one agent from the Linear tickets sidebar so the plugin remembers the provider and model, then Plan starts the run again.");
     const project = await findProject(paseo, mapping.projectId).catch((error: unknown) => {

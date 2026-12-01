@@ -268,6 +268,13 @@ name equals the Linear project name is preselected when exactly one matches. A c
 by hand is never overridden. The Paseo Agents menu bar app's **Control panel → Project mappings** lists the saved mappings and can
 forget them. Mappings are stored per host in `settings.json`.
 
+Unattended starts (dispatch, steward restarts, planner runs) use saved mappings only. A ticket in
+a Linear project uses that project's mapping and never its team's: until the project has one, its
+starts fail with "No Paseo project is mapped to *project*" instead of opening in the repository of
+the team's project-less tickets. A new Linear project therefore needs one mapping before its
+tickets run: start one of its agents from the sidebar, or add a `project:<Linear project id>` entry.
+The team mapping applies only to tickets without a project.
+
 ## Worktree shards
 
 By default every ticket of a repository gets its worktree from the same git directory, and the
@@ -2057,8 +2064,8 @@ the ticket itself changing, or a deleted ticket, shows up with the next full rea
   launching, so a handover cannot launch a planner on the old host from captured settings.
   Turning off auto-dispatch on a local host still permits an intentional manual Plan.
 - **Planner run.** The plugin launches the run's agent itself, in the Paseo project the
-  [project mappings](#project-mappings) give the Linear project (else the busiest team of its
-  tickets), in that project's own checkout with no worktree or branch: the run changes no code. No agent slot and no memory lease holds it back: it only
+  [project mappings](#project-mappings) give the Linear project (never its team's: an unmapped
+  project refuses the run), in that project's own checkout with no worktree or branch: the run changes no code. No agent slot and no memory lease holds it back: it only
   orders tickets, and while it waits none of its project's new tickets can be handed out. Its
   first prompt is the brief: every open ticket of the project (In Progress and In Review included)
   in one line with its state, priority, labels, open blockers and links, the new ones marked and
