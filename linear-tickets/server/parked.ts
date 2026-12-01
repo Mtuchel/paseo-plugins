@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { execFile, spawn } from "./child-processes";
 import { plannotatorPaths } from "./plannotator";
 import { PLANNOTATOR_HOST_SOURCE } from "./plannotator-host-source";
+import { PLANNOTATOR_ALLOWED_HOSTS_ENV, withAllowedHost } from "./plannotator-hosts";
 import { type RepairExclusion, withEffect } from "./repair-exclusion";
 
 // Parked plans (README, "Parked plans"). A plan the risk policy leaves to the owner does not keep
@@ -146,11 +147,12 @@ const LOG_CHUNK_BYTES = 256 * 1024;
 
 type HostState = { pid: number; version: string; at: string };
 
-// What the running host must match to be kept: its source, Bun, and the Plannotator it serves.
-function hostVersion(found: HostLocation): string {
+// What the running host must match to be kept: its source, Bun, the Plannotator it serves, and the
+// Host names its review servers allow (a new tailnet name replaces it once).
+function hostVersion(found: HostLocation, allowedHosts: string | undefined): string {
   let plannotatorPackage = "";
   try { plannotatorPackage = readFileSync(join(found.plannotator, "package.json"), "utf8"); } catch { /* versioned by path only */ }
-  return createHash("sha256").update(PLANNOTATOR_HOST_SOURCE).update("\0").update(found.bun).update("\0").update(found.plannotator).update("\0").update(plannotatorPackage).digest("hex").slice(0, 16);
+  return createHash("sha256").update(PLANNOTATOR_HOST_SOURCE).update("\0").update(found.bun).update("\0").update(found.plannotator).update("\0").update(plannotatorPackage).update("\0").update(allowedHosts ?? "").digest("hex").slice(0, 16);
 }
 
 function processAlive(pid: number): boolean {
@@ -167,6 +169,7 @@ export class PlannotatorHost {
   private monitor: NodeJS.Timeout | null = null;
   private found: HostLocation | null = null;
   private version = "";
+  private allowedHosts: string | undefined;
   private spawned: { pid: number; at: number } | null = null;
   private live = false;
   private checking: Promise<void> | null = null;
@@ -177,6 +180,8 @@ export class PlannotatorHost {
     private readonly paths = parkedPaths(),
     private readonly locate: () => HostLocation | null = () => locateHost(),
     private readonly timings: HostTimings = TIMINGS,
+    // This host's MagicDNS name, or null: review links reach the plan servers under it.
+    private readonly tailnet: () => Promise<string | null> = async () => null,
   ) {}
 
   // Whether parked plans are served right now; false keeps agents waiting for the owner.
@@ -189,7 +194,9 @@ export class PlannotatorHost {
     const found = this.locate();
     if (!found) { console.error("[linear-tickets] Plannotator host unavailable (needs Bun and omp's @plannotator/pi-extension): plans that need the owner keep their agents waiting"); return; }
     this.found = found;
-    this.version = hostVersion(found);
+    this.allowedHosts = withAllowedHost(process.env[PLANNOTATOR_ALLOWED_HOSTS_ENV], await this.tailnet());
+    if (this.stopped) return;
+    this.version = hostVersion(found, this.allowedHosts);
     await mkdir(this.paths.parked, { recursive: true, mode: 0o700 });
     const temporary = `${this.paths.script}.${randomUUID()}.tmp`;
     try {
@@ -270,6 +277,7 @@ export class PlannotatorHost {
         LINEAR_TICKETS_PLANNOTATOR_HOST_VERSION: this.version,
         LINEAR_TICKETS_PLANNOTATOR_PORTS: this.paths.ports,
         LINEAR_TICKETS_PLANNOTATOR_PLUGIN_ALIVE: this.paths.alive,
+        ...(this.allowedHosts ? { [PLANNOTATOR_ALLOWED_HOSTS_ENV]: this.allowedHosts } : {}),
       },
       stdio: ["ignore", { file: this.paths.log, flags: "a", mode: 0o600 }, { file: this.paths.log, flags: "a", mode: 0o600 }],
     });

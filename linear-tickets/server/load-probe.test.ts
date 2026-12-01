@@ -263,7 +263,7 @@ function paseoFor(clock: FakeClock, refreshMs: number, found: boolean): PaseoApi
   } }) } } as unknown as PaseoApi;
 }
 
-const prepareDeps = { attach: () => {}, plannotator: async () => null, envs: { read: async () => ({}) } };
+const prepareDeps = { attach: () => {}, plannotator: async () => null, tailnet: async () => null, envs: { read: async () => ({}) } };
 
 test("a session_open prepare with a slow refresh logs its start and every awaited step; a fast one logs nothing", async () => {
   const clock = new FakeClock();

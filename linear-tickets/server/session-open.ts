@@ -4,6 +4,7 @@ import { resumeGuard, type ResumeGuardDeps } from "./activation-guard";
 import { sessionEnv } from "./agent-env";
 import { loadProbe, type LoadProbe } from "./load-probe";
 import { PLAN_TICKET_ENV } from "./plan-policy";
+import { PLANNOTATOR_ALLOWED_HOSTS_ENV, withAllowedHost } from "./plannotator-hosts";
 
 // The plugin's two `agent.session_open` hooks, both timed by the load probe (README,
 // "Diagnostics"): the daemon gives every hook 30 s, so an open that comes close names its slow
@@ -31,6 +32,8 @@ export type SessionPrepareDeps = {
   attach: (paseo: PaseoApi) => void;
   // The Plannotator browser script's path, or null when it could not be written.
   plannotator: () => Promise<string | null>;
+  // This host's MagicDNS name, or null: review links reach the session's Plannotator under it.
+  tailnet: () => Promise<string | null>;
   envs: { read: (agentId: string) => Promise<Record<string, string>> };
 };
 
@@ -41,6 +44,7 @@ export function sessionPrepare(deps: SessionPrepareDeps, probe: Probe = loadProb
   return ({ request }, { paseo }) => probe.time("session_open.prepare", async () => {
     deps.attach(paseo);
     const browser = await probe.step("plannotator", deps.plannotator);
+    const allowedHosts = browser ? withAllowedHost(request.env[PLANNOTATOR_ALLOWED_HOSTS_ENV] ?? process.env[PLANNOTATOR_ALLOWED_HOSTS_ENV], await probe.step("tailnet", deps.tailnet)) : undefined;
     const saved = await probe.step("env", () => deps.envs.read(request.agentId));
     let labels: Record<string, string> | undefined;
     if (request.reason === "resume") {
@@ -50,7 +54,11 @@ export function sessionPrepare(deps: SessionPrepareDeps, probe: Probe = loadProb
     } else if (!request.env[PLAN_TICKET_ENV]) {
       labels = await probe.step("refresh", () => paseo.agents.ref(request.agentId).refresh().then((found) => found?.agent.labels, () => undefined));
     }
-    const env = { ...(browser ? { PLANNOTATOR_BROWSER: browser } : {}), ...sessionEnv(request.env, labels, saved) };
+    const env = {
+      ...(browser ? { PLANNOTATOR_BROWSER: browser } : {}),
+      ...(allowedHosts ? { [PLANNOTATOR_ALLOWED_HOSTS_ENV]: allowedHosts } : {}),
+      ...sessionEnv(request.env, labels, saved),
+    };
     return Object.keys(env).length ? { ...request, env: { ...request.env, ...env } } : undefined;
   }, "hook");
 }
