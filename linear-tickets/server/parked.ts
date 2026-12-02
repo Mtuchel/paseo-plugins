@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { link, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFile, spawn } from "./child-processes";
 import { plannotatorPaths } from "./plannotator";
@@ -128,13 +128,32 @@ export class ParkedPlans {
   }
 }
 
-// Where the host's two prerequisites live; null when either is missing (then plans are not parked
-// and their agents wait for the owner as before). The env overrides exist for tests.
+// Where the host's two prerequisites live, or which one is missing and where it was looked for
+// (then plans are not parked and their agents wait for the owner as before). The env overrides
+// and the search path exist for tests.
 export type HostLocation = { bun: string; plannotator: string };
-export function locateHost(home = homedir()): HostLocation | null {
-  const bun = [process.env.LINEAR_TICKETS_BUN, join(home, ".bun", "bin", "bun"), "/opt/homebrew/bin/bun", "/usr/local/bin/bun"].find((path): path is string => Boolean(path) && existsSync(path!));
+export type HostMissing = { missing: string };
+export type HostLookup = HostLocation | HostMissing;
+
+function executable(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+export function locateHost(home = homedir(), searchPath = process.env.PATH ?? ""): HostLookup {
+  // A mise or asdf shim is a symlink to its manager and dispatches on its own name, so the
+  // candidate stays as found: resolving it would name the manager instead of Bun. The fixed
+  // installs stay last so an existing ~/.bun keeps the host version it already runs with.
+  const bun = [process.env.LINEAR_TICKETS_BUN, join(home, ".bun", "bin", "bun"), ...searchPath.split(delimiter).filter(Boolean).map((directory) => join(directory, "bun")), "/opt/homebrew/bin/bun", "/usr/local/bin/bun"].find((candidate): candidate is string => Boolean(candidate) && executable(candidate!));
   const plannotator = process.env.LINEAR_TICKETS_PLANNOTATOR_PACKAGE ?? join(home, ".omp", "plugins", "node_modules", "@plannotator", "pi-extension");
-  return bun && existsSync(join(plannotator, "server", "serverPlan.ts")) && existsSync(join(plannotator, "plannotator.html")) ? { bun, plannotator } : null;
+  const missing = [
+    ...(bun ? [] : ["Bun not found (looked in LINEAR_TICKETS_BUN, ~/.bun/bin/bun, PATH, /opt/homebrew/bin/bun, /usr/local/bin/bun)"]),
+    ...(existsSync(join(plannotator, "server", "serverPlan.ts")) && existsSync(join(plannotator, "plannotator.html")) ? [] : [`omp's @plannotator/pi-extension not found at ${plannotator}${process.env.LINEAR_TICKETS_PLANNOTATOR_PACKAGE ? " (LINEAR_TICKETS_PLANNOTATOR_PACKAGE)" : ""}`]),
+  ];
+  return bun && !missing.length ? { bun, plannotator } : { missing: missing.join("; ") };
 }
 
 // How often the plugin checks the host, how old its heartbeat may be, and how long a host just
@@ -168,6 +187,8 @@ export class PlannotatorHost {
   private stopped = true;
   private monitor: NodeJS.Timeout | null = null;
   private found: HostLocation | null = null;
+  // Why the last lookup found nothing, so the monitor repeats it only when the reason changes.
+  private unavailable: string | null = null;
   private version = "";
   private allowedHosts: string | undefined;
   private spawned: { pid: number; at: number } | null = null;
@@ -178,7 +199,7 @@ export class PlannotatorHost {
 
   constructor(
     private readonly paths = parkedPaths(),
-    private readonly locate: () => HostLocation | null = () => locateHost(),
+    private readonly locate: () => HostLookup = () => locateHost(),
     private readonly timings: HostTimings = TIMINGS,
     // This host's MagicDNS name, or null: review links reach the plan servers under it.
     private readonly tailnet: () => Promise<string | null> = async () => null,
@@ -191,24 +212,13 @@ export class PlannotatorHost {
 
   async start(): Promise<void> {
     this.stopped = false;
-    const found = this.locate();
-    if (!found) { console.error("[linear-tickets] Plannotator host unavailable (needs Bun and omp's @plannotator/pi-extension): plans that need the owner keep their agents waiting"); return; }
-    this.found = found;
-    this.allowedHosts = withAllowedHost(process.env[PLANNOTATOR_ALLOWED_HOSTS_ENV], await this.tailnet());
-    if (this.stopped) return;
-    this.version = hostVersion(found, this.allowedHosts);
-    await mkdir(this.paths.parked, { recursive: true, mode: 0o700 });
-    const temporary = `${this.paths.script}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, PLANNOTATOR_HOST_SOURCE, { mode: 0o600, flag: "wx" });
-      await rename(temporary, this.paths.script);
-    } finally { await rm(temporary, { force: true }); }
-    // Output from before this plugin run is not repeated.
-    this.logOffset = (await stat(this.paths.log).catch(() => null))?.size ?? 0;
-    this.logRest = "";
+    this.found = null;
+    this.unavailable = null;
+    // The monitor also runs while a prerequisite is missing, so installing it later needs no
+    // plugin reload; the lookup repeats on every tick and its reason is logged once.
+    clearInterval(this.monitor ?? undefined);
     await this.check();
     if (this.stopped) return;
-    clearInterval(this.monitor ?? undefined);
     this.monitor = setInterval(() => { void this.check(); }, this.timings.monitorMs);
     this.monitor.unref?.();
   }
@@ -228,6 +238,8 @@ export class PlannotatorHost {
   }
 
   private async checkOnce(): Promise<void> {
+    if (this.stopped) return;
+    if (!this.found && !(await this.prepare())) return;
     const found = this.found;
     if (this.stopped || !found) return;
     await writeFile(this.paths.alive, new Date().toISOString(), { mode: 0o600 });
@@ -247,6 +259,34 @@ export class PlannotatorHost {
     await this.stopHosts();
     if (this.stopped) return;
     await this.spawn(found);
+  }
+
+  // Locates Bun and Plannotator, then prepares the script the next plugin run adopts. False keeps
+  // the monitor retrying; the reason reaches the log only when it differs from the last one.
+  private async prepare(): Promise<boolean> {
+    const located = this.locate();
+    if ("missing" in located) {
+      if (located.missing !== this.unavailable) console.error(`[linear-tickets] Plannotator host unavailable: ${located.missing}; plans that need the owner keep their agents waiting`);
+      this.unavailable = located.missing;
+      this.found = null;
+      this.live = false;
+      return false;
+    }
+    this.unavailable = null;
+    this.found = located;
+    this.allowedHosts = withAllowedHost(process.env[PLANNOTATOR_ALLOWED_HOSTS_ENV], await this.tailnet());
+    if (this.stopped) return false;
+    this.version = hostVersion(located, this.allowedHosts);
+    await mkdir(this.paths.parked, { recursive: true, mode: 0o700 });
+    const temporary = `${this.paths.script}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, PLANNOTATOR_HOST_SOURCE, { mode: 0o600, flag: "wx" });
+      await rename(temporary, this.paths.script);
+    } finally { await rm(temporary, { force: true }); }
+    // Output from before this plugin run is not repeated.
+    this.logOffset = (await stat(this.paths.log).catch(() => null))?.size ?? 0;
+    this.logRest = "";
+    return !this.stopped;
   }
 
   private async readState(): Promise<HostState | null> {
