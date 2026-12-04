@@ -98,6 +98,9 @@ export class ManualTasks {
       linear: Linear;
       settings: Pick<Settings, "read">;
       check?: (command: string, directories: string[]) => Promise<CheckResult>;
+      // Draining into a peer: the tickets this host keeps. The poll reads, announces and settles
+      // only their tasks; the rest wait for whoever owns the ticket (TUC-3779). Null: not draining.
+      drained?: () => Promise<Set<string> | null>;
     },
     private readonly directory = join(paseoHome(), "linear-tickets", "manual-tasks"),
   ) {}
@@ -215,7 +218,8 @@ export class ManualTasks {
   private async run(): Promise<void> {
     // A new task's repository is looked up on the first poll after the agent wrote it, while its
     // worktree still exists: an archived agent's worktree is deleted later.
-    const tasks = await Promise.all((await this.tasks()).map((task) => this.located(task)));
+    const kept = await this.deps.drained?.() ?? null;
+    const tasks = await Promise.all((await this.tasks()).filter((task) => !kept || kept.has(task.parentId)).map((task) => this.located(task)));
     if (!tasks.length) return;
     let statuses: Map<string, IssueStatus>;
     try {

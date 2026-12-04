@@ -55,6 +55,9 @@ type Deps = {
   routes?: Pick<SmallRoutes, "ownerRequested">;
   // The shared read-only agent listing (TUC-3006).
   agentDirectory: Pick<AgentDirectory, "live">;
+  // Draining into a peer: the tickets this host keeps; the poll watches only their agents, so a
+  // handed-over ticket is neither read nor its retired agent woken here (TUC-3779). Null: not draining.
+  drained?: () => Promise<Set<string> | null>;
 };
 // Per agent: the request ids delivered to it, and when the planning round it answers started (the
 // newest request delivered; null until one was). `checkedAt` (this host's clock), `updatedAt` and
@@ -228,7 +231,8 @@ export class PlanRequests {
     const paseo = this.paseo;
     if (!paseo || this.stopped) return;
     const startedAt = new Date().toISOString();
-    const agents = await ticketAgents(this.deps.agentDirectory);
+    const kept = await this.deps.drained?.() ?? null;
+    const agents = (await ticketAgents(this.deps.agentDirectory)).filter((agent) => !kept || kept.has(agent.issueId));
     const trusted = new Set(await this.deps.apps.ids());
     const apps = [...trusted].sort().join(",");
     const previous = await this.load();

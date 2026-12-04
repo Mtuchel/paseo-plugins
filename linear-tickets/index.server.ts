@@ -261,6 +261,10 @@ export default function contribute(server: PluginServerContext) {
     handover: { resumeSnapshot: (issueId) => handover.resumeSnapshot(issueId) } });
   const intake = new ActivationIntake({ settings, paseo: () => attachedPaseo, linear: () => linear, starter: () => starter, launcher: () => launcher, sessions: () => sessions, sessionFor: (agentId) => sessions.sessionFor(agentId), host: hostName, watchdog: watchdogStore, replies,
     forward: (envelope) => drain.forward(envelope), parked: waitingPlans });
+  // Draining into a peer: the tickets this host keeps, the only ones its background passes act on
+  // (TUC-3779); an unknown set (no daemon, no seeded allowlist) keeps none, as ticketOwnership
+  // answers. Null: not draining.
+  const drainedTickets = async () => (await settings.read()).activation.mode === "remote" ? await drain.ownedTickets() ?? new Set<string>() : null;
   activationGuard = async (issueId) => {
     const { mode, peer } = (await settings.read()).activation;
     // A guard that cannot read its own state refuses: it starts nothing on a guess, and the
@@ -310,7 +314,7 @@ export default function contribute(server: PluginServerContext) {
   const newTickets = new NewTicketCheck({ linear, related: relatedWork, pullRequests: pullRequestFiles, settings });
   const writeback = new Writeback(linear, settings, { sessions, handover }, undefined, undefined, needsYou);
   // The before-merge manual tasks of a ticket (manual-tasks.ts), read by the steward's facts.
-  const manualTasks = new ManualTasks({ linear, settings });
+  const manualTasks = new ManualTasks({ linear, settings, drained: drainedTickets });
   // The steward's pass runs inside the pull request watch's poll (see below); the watch is built
   // after it, so its readers are reached lazily, when the first pass runs.
   let steward: Steward | null = null;
@@ -320,9 +324,8 @@ export default function contribute(server: PluginServerContext) {
     watchdog: watchdogStore, manualTasks, needsYou, settings,
     // Which host owns a ticket's automatic work (activation-guard.ts ticketOwnership).
     owner: (issueId) => ticketOwner(issueId),
-    // Draining into a peer: the steward moves only the tickets the kept agents still own; an
-    // unknown set (no daemon, no seeded allowlist) moves none, as ticketOwnership answers.
-    drained: async () => (await settings.read()).activation.mode === "remote" ? await drain.ownedTickets() ?? new Set<string>() : null,
+    // Draining into a peer: the steward moves only the tickets the kept agents still own.
+    drained: drainedTickets,
     // Cached PR facts for classification; completion separately checks the current,
     // full PR inventory across every attached, recorded and worktree repository.
     pulls: (urls) => pullRequests.pullStates(urls),
@@ -549,6 +552,7 @@ export default function contribute(server: PluginServerContext) {
   plannotator.recordDecisions(decisions);
   plannotator.useSmallRoutes(smallRoutes);
   const watchdog: Watchdog = new Watchdog({ store: watchdogStore, sessions, linear, settings, handover, needsYou, manualTasks,
+    drained: drainedTickets,
     // The exhausted cycle's terminal step is the steward's escalation (README, "Ticket steward").
     escalate: (issueId, identifier, reason) => steward!.escalateExhausted(issueId, identifier, reason) });
   // The ticket states crash recovery last saw, fed by every state the plugin writes (README, "Crashed agents").
@@ -584,7 +588,7 @@ export default function contribute(server: PluginServerContext) {
       }
     })),
   });
-  planRequests = new PlanRequests({ linear, apps: trustedApps, agentDirectory, prompt: (agentId, text) => sessions.prompt(agentId, text), routes: smallRoutes });
+  planRequests = new PlanRequests({ linear, apps: trustedApps, agentDirectory, prompt: (agentId, text) => sessions.prompt(agentId, text), routes: smallRoutes, drained: drainedTickets });
   // An approved plan's `## Related work` written into Linear (README, "Related work"), and the
   // requests it leaves on other tickets' plans.
   const planRelations = new PlanRelations(linear, (issueId, identifier, since, hash) => planRequests!.requests(issueId, identifier, since, hash), () => hostName);

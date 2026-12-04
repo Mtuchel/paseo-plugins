@@ -32,7 +32,8 @@ async function harness(run: (h: {
   file: (agentId: string) => Promise<{ identifier: string; at: string; message: string }>;
   directory: string;
   delivery: { outcome: "sent" | "busy" | "waiting" | "unavailable" };
-}) => Promise<void>, options: { comments?: Comment[]; events?: LabelEvent[]; plan?: string | null; labels?: { id: string; name: string }[]; apps?: string[]; provider?: string } = {}) {
+  stampReads: string[][];
+}) => Promise<void>, options: { comments?: Comment[]; events?: LabelEvent[]; plan?: string | null; labels?: { id: string; name: string }[]; apps?: string[]; provider?: string; drained?: () => Promise<Set<string> | null> } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "paseo-plan-requests-"));
   const prompts: string[] = [];
   const comments = options.comments ?? [];
@@ -45,14 +46,15 @@ async function harness(run: (h: {
   const agentDirectory = new AgentDirectory({ liveTtlMs: 0 });
   agentDirectory.attach(paseo);
   const delivery = { outcome: "sent" as "sent" | "busy" | "waiting" | "unavailable" };
+  const stampReads: string[][] = [];
   const build = () => new PlanRequests({
     linear: {
       // As Linear's: a label change moves the ticket's `updatedAt`, a replan comment is its newest.
       // The fixture's dates are older than the clock, so the read's `since` window is not modelled.
-      planRequestStamps: async (ids: string[]) => new Map(ids.map((id) => [id, {
+      planRequestStamps: async (ids: string[]) => { stampReads.push(ids); return new Map(ids.map((id) => [id, {
         updatedAt: [CREATED_AT, ...events.map((event) => event.at)].sort().at(-1)!,
         replanAt: comments.map((item) => item.at).sort().at(-1) ?? null,
-      }])),
+      }])); },
       issueDocument: async () => plan,
       replanComments: async (_issueId: string, since: string) => comments.filter((item) => item.at > since),
       existingLabelId: async (name: string) => labels.find((label) => label.name.trim().toLowerCase() === name)?.id ?? null,
@@ -64,6 +66,7 @@ async function harness(run: (h: {
     prompt: async (agentId: string, text: string) => { prompts.push(`${agentId}: ${text}`); return delivery.outcome; },
     directory,
     agentDirectory,
+    drained: options.drained,
   });
   let requests = build();
   requests.attach(paseo);
@@ -79,7 +82,7 @@ async function harness(run: (h: {
         await requests.poll();
         return requests;
       },
-      prompts, comments, events, files, directory, delivery, file: async (agentId) => JSON.parse(await readFile(join(directory, agentId), "utf8")),
+      prompts, comments, events, files, directory, delivery, stampReads, file: async (agentId) => JSON.parse(await readFile(join(directory, agentId), "utf8")),
     });
   } finally {
     requests.stop();
@@ -101,6 +104,23 @@ test("AC-13: a trusted replan comment for the current plan reaches the agent onc
     assert.equal(prompts.length, 1, "a handled request is never delivered twice");
     assert.equal(await requests.roundStartedAt("agent-1"), "2026-10-03T10:00:00.000Z");
   });
+});
+
+test("a draining host neither reads nor delivers replan requests for tickets it no longer keeps (TUC-3779)", async () => {
+  const kept = new Set<string>();
+  await harness(async ({ requests, prompts, comments, files, stampReads }) => {
+    comments.push(comment("c-1", "2026-10-03T10:00:00.000Z", "app-1"));
+    await requests.poll();
+    assert.deepEqual(stampReads, [], "the peer's ticket is not read");
+    assert.deepEqual(await files(), []);
+    assert.deepEqual(prompts, []);
+
+    kept.add("issue-1");
+    await requests.poll();
+    assert.deepEqual(stampReads, [["issue-1"]]);
+    assert.deepEqual(await files(), ["agent-1"], "a kept ticket's request is still delivered");
+    assert.equal(prompts.length, 1);
+  }, { drained: async () => kept });
 });
 
 test("AC-13: a replan comment from anyone but a trusted Paseo app is ignored", async () => {

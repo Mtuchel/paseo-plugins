@@ -748,8 +748,9 @@ at most every 5 minutes, so a finished ticket's root retires up to 5 minutes lat
 destination keep their own replies and approvals even if the old host also claims that ticket;
 existing overlap is not resolved by stopping workers. Resuming a retired ticket root on the old
 host is refused, including a heartbeat or a manual resume; unrelated chats are unaffected. The
-old host's ticket steward reads and moves only the tickets its retained roots still own; the
-destination's steward handles every other ticket.
+old host's ticket steward, stuck-agent watchdog, manual-task poll and replan-request poll read and
+act on only the tickets its retained roots still own; the destination handles every other ticket.
+An old host whose kept set cannot be read acts on none.
 
 New native threads, replies without a retained local owner, project work, parked-plan
 implementations and automatic replacements go to the destination's normal start gate,
