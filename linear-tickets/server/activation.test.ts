@@ -315,6 +315,59 @@ test("kept tickets' states are read in one request per window, a finished one ne
   assert.equal(requests.length, 4);
 });
 
+test("overlapping sweeps and ownership questions share one state read in flight; its answer is final for all of them (TUC-3779)", async (t) => {
+  const home = await withHome(t);
+  const ids = ["i1", "i2", "i3"];
+  const requests: string[][] = [];
+  const clock = { now: Date.parse("2026-12-04T12:00:00Z") };
+  // Executor form: the plugin's TypeScript lib predates Promise.withResolvers.
+  let gate: { open: (states: Map<string, { statusType: string }>) => void } | null = null;
+  // Holds each caller at its first thread lookup until all four callers wait, so they reach the state read together.
+  let barrier: { calls: number; release: () => void; held: Promise<void> } | null = null;
+  const daemon = fakeDaemon(ids.map((issueId) => ({ id: `a-${issueId}`, issueId, status: "idle" as const })));
+  const drain = drainFor(home, daemon, {
+    now: () => clock.now,
+    sessionFor: async () => {
+      if (barrier && ++barrier.calls === 4) barrier.release();
+      if (barrier) await barrier.held;
+      return null;
+    },
+    ticketStates: (issueIds) => {
+      requests.push([...issueIds].sort());
+      if (!gate) return Promise.resolve(new Map(issueIds.map((id) => [id, { statusType: "started" }])));
+      return new Promise((resolve) => { gate!.open = resolve; });
+    },
+  });
+  await drain.readyNow();
+  assert.equal((await drain.ownedTickets())!.size, 3);
+  requests.length = 0;
+
+  // The window expires; a claim sweep and two ownership questions overlap while Linear is slow.
+  clock.now += 5 * 60_000;
+  gate = { open: () => assert.fail("no read started") };
+  let release = () => {};
+  barrier = { calls: 0, release: () => release(), held: new Promise<void>((resolve) => { release = resolve; }) };
+  const pending = [drain.ownedTickets(), drain.ownerFor("i1"), drain.ownerFor("i2"), drain.ownedTickets()] as const;
+  await barrier.held;
+  barrier = null;
+  // Released callers reach the read through microtasks only; one event-loop turn lets all of them arrive.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [ids], "one read for all of them");
+  gate.open(new Map([["i1", { statusType: "completed" }], ["i2", { statusType: "started" }]]));
+  const [sweep, first, second, again] = await Promise.all(pending);
+  assert.deepEqual([...sweep!].sort(), ["i2", "i3"], "the finished ticket is retired for every waiter");
+  assert.equal(first, null);
+  assert.ok(second);
+  assert.deepEqual([...again!].sort(), ["i2", "i3"]);
+
+  // The next window reads only the open tickets; the finished one stays finished.
+  gate = null;
+  clock.now += 5 * 60_000;
+  assert.deepEqual([...(await drain.ownedTickets())!].sort(), ["i2", "i3"]);
+  assert.deepEqual(requests.slice(1), [["i2", "i3"]]);
+  assert.equal(await drain.ownerFor("i1"), null);
+});
+
 test("an allowlisted root whose thread was closed is retired and released from the claims", async (t) => {
   const home = await withHome(t);
   const daemon = fakeDaemon([{ id: "a-run", issueId: "i1", status: "running" }]);

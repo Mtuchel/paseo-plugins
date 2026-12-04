@@ -249,6 +249,9 @@ export class DrainRouter implements ActivationSink {
   private sweeping = false;
   // The kept tickets' last state reads (liveAllowlisted): finished for good, or open as of `at`.
   private readonly ticketStates = new Map<string, { finished: boolean; at: number }>();
+  // The state read in flight per ticket: overlapping sweeps and ownership questions wait for it
+  // instead of reading the same tickets again.
+  private readonly stateReads = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: DrainDeps) {
     this.home = deps.home ?? activationDirectory();
@@ -629,21 +632,25 @@ export class DrainRouter implements ActivationSink {
   }
 
   // Which kept tickets are finished (done or canceled), read through the cache above: the tickets
-  // whose cached state expired are read in one request. A ticket missing from the result (deleted
-  // or invisible) counts as open until its window ends; a failed read caches nothing and keeps
-  // every agent.
+  // whose cached state expired and that no read in flight covers are read in one request. A ticket
+  // missing from the result (deleted or invisible) counts as open until its window ends; a failed
+  // read caches nothing and keeps every agent.
   private async finished(issueIds: string[]): Promise<Set<string>> {
     const now = this.now();
     const stale = issueIds.filter((id) => {
+      if (this.stateReads.has(id)) return false;
       const known = this.ticketStates.get(id);
       return !known || (!known.finished && now - known.at >= TICKET_STATE_TTL_MS);
     });
     if (stale.length && this.deps.ticketStates) {
-      const states = await this.deps.ticketStates(stale).catch(() => null);
-      if (states) {
+      const read: Promise<void> = this.deps.ticketStates(stale).then((states) => {
         for (const id of stale) this.ticketStates.set(id, { finished: FINISHED_TICKET.has(states.get(id)?.statusType ?? ""), at: now });
-      }
+      }, () => undefined).finally(() => {
+        for (const id of stale) this.stateReads.delete(id);
+      });
+      for (const id of stale) this.stateReads.set(id, read);
     }
+    await Promise.all(new Set(issueIds.flatMap((id) => this.stateReads.get(id) ?? [])));
     return new Set(issueIds.filter((id) => this.ticketStates.get(id)?.finished));
   }
 
