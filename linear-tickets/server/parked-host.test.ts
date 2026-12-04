@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { locateHost, parkedPaths, PlannotatorHost, type ParkedPlan } from "./parked";
@@ -56,7 +57,8 @@ async function setup(t: TestContext, env: Record<string, string> = {}) {
   const saved = { ...process.env };
   Object.assign(process.env, { LINEAR_TICKETS_PLANNOTATOR_PACKAGE: plannotator, LINEAR_TICKETS_PARKED_SWEEP_MS: "100", LINEAR_TICKETS_PLANNOTATOR_PORT_RANGE: `${FIRST_PORT}-${FIRST_PORT + 9}`, ...env });
   // Bun from this machine; Plannotator is the stand-in above.
-  const found = locateHost();
+  const located = locateHost();
+  const found = "missing" in located ? null : located;
   const paths = parkedPaths(home);
   await mkdir(paths.parked, { recursive: true });
   await mkdir(paths.decisions, { recursive: true });
@@ -82,7 +84,7 @@ renameSync(join(events, "." + name + ".tmp"), join(events, name));
   };
   const hosts: PlannotatorHost[] = [];
   const host = (tailnet: string | null = null) => {
-    const created = new PlannotatorHost(paths, () => found, TIMINGS, async () => tailnet);
+    const created = new PlannotatorHost(paths, () => found ?? { missing: "Bun not found" }, TIMINGS, async () => tailnet);
     hosts.push(created);
     return created;
   };
@@ -255,4 +257,98 @@ test("the host's plan servers allow this host's tailnet name; a host started wit
   await until("a new host", async () => { const now = await hostPid().catch(() => pid); return now !== pid && now; });
   await until("the plan served again", async () => (await opened()).length >= 2);
   assert.equal(await until("the new server", () => allowedHosts(review.url)), "proxy.example.com,agents-hh.tail5efd6b.ts.net");
+});
+
+// The daemon runs with the owner's PATH: a Bun installed through mise or asdf is a shim there,
+// while ~/.bun holds no Bun. A shim is a symlink to its manager and must stay the candidate.
+test("Bun is found on PATH when ~/.bun has none, and only as an executable file", async (t) => {
+  const saved = { ...process.env };
+  t.after(() => { process.env = saved; });
+  const root = await mkdtemp(join(tmpdir(), "paseo-locate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const plannotator = join(root, "pi-extension");
+  await mkdir(join(plannotator, "server"), { recursive: true });
+  await writeFile(join(plannotator, "server", "serverPlan.ts"), "");
+  await writeFile(join(plannotator, "plannotator.html"), "");
+  delete process.env.LINEAR_TICKETS_BUN;
+  process.env.LINEAR_TICKETS_PLANNOTATOR_PACKAGE = plannotator;
+
+  // A non-executable file and a directory named bun are not Bun.
+  const earlier = join(root, "earlier");
+  const bin = join(root, "bin");
+  await mkdir(earlier);
+  await mkdir(bin);
+  await writeFile(join(earlier, "bun"), "#!/bin/sh\n");
+  await chmod(join(earlier, "bun"), 0o644);
+  await mkdir(join(root, "third", "bun"), { recursive: true });
+  await writeFile(join(bin, "bun"), "#!/bin/sh\nexit 0\n");
+  await chmod(join(bin, "bun"), 0o755);
+
+  const searchPath = [earlier, join(root, "third"), bin].join(delimiter);
+  assert.deepEqual(locateHost(home, searchPath), { bun: join(bin, "bun"), plannotator });
+
+  // A shim stays the PATH entry: resolving it would name its manager instead of Bun.
+  const shim = join(root, "shim");
+  await mkdir(shim);
+  await symlink(join(bin, "bun"), join(shim, "bun"));
+  const shimmed = locateHost(home, shim);
+  assert.equal("bun" in shimmed ? shimmed.bun : null, join(shim, "bun"));
+
+  // Nothing on PATH and no fixed install: the lookup says what is missing instead of null.
+  if (!["/opt/homebrew/bin/bun", "/usr/local/bin/bun"].some(existsSync)) {
+    assert.equal("missing" in locateHost(home, earlier), true);
+  }
+
+  // Bun found but the Plannotator package absent: that package is the missing piece.
+  process.env.LINEAR_TICKETS_PLANNOTATOR_PACKAGE = join(root, "absent-extension");
+  const noPackage = locateHost(home, shim);
+  assert.equal("missing" in noPackage, true);
+  assert.equal("bun" in noPackage, false);
+});
+
+// A host started before Bun exists keeps retrying the lookup, so installing Bun later starts it
+// without a plugin reload (README, "Parked plans").
+test("the host starts once its prerequisites appear, without a reload", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-locate-retry-"));
+  const home = join(root, "home");
+  const paths = parkedPaths(home);
+  await mkdir(paths.parked, { recursive: true });
+  const fake = join(root, "fake-bun");
+  const pidFile = join(root, "fake-bun.pid");
+  // Stands in for Bun: records its pid and stays running, so the host counts as available.
+  await writeFile(fake, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 60\n`);
+  await chmod(fake, 0o755);
+  let bun: string | null = null;
+  const created: PlannotatorHost[] = [];
+  t.after(async () => {
+    for (const host of created) host.stop();
+    try { process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL"); } catch { /* never started */ }
+    await rm(root, { recursive: true, force: true });
+  });
+  const timings = { monitorMs: 100, staleMs: 1_500, startupMs: 60_000 };
+  const host = () => {
+    const next = new PlannotatorHost(paths, () => (bun ? { bun, plannotator: join(root, "pi-extension") } : { missing: "Bun not found" }), timings);
+    created.push(next);
+    return next;
+  };
+
+  const first = host();
+  await first.start();
+  assert.equal(first.available(), false, "nothing starts while Bun is missing");
+  bun = fake;
+  await until("the host to start", async () => first.available());
+  const running = await readFile(pidFile, "utf8").catch(() => null);
+  assert.notEqual(running, null, "the host runs the Bun the lookup found");
+
+  // A host stopped before the prerequisite appeared starts nothing afterwards: the fake Bun's
+  // pid stays the one already recorded instead of a second one.
+  bun = null;
+  const second = host();
+  await second.start();
+  second.stop();
+  bun = fake;
+  await sleep(400);
+  assert.equal(second.available(), false);
+  assert.equal(await readFile(pidFile, "utf8").catch(() => null), running, "no host was started after stop");
 });
