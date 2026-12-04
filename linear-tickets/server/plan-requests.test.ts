@@ -120,6 +120,14 @@ test("a draining host neither reads nor delivers replan requests for tickets it 
     assert.deepEqual(stampReads, [["issue-1"]]);
     assert.deepEqual(await files(), ["agent-1"], "a kept ticket's request is still delivered");
     assert.equal(prompts.length, 1);
+
+    // Unreadable kept set, then kept again: the receipt and pending file survive, no second prompt.
+    kept.clear();
+    await requests.poll();
+    assert.deepEqual(await files(), ["agent-1"]);
+    kept.add("issue-1");
+    await requests.poll();
+    assert.equal(prompts.length, 1, "a delivered request is not delivered again");
   }, { drained: async () => kept });
 });
 

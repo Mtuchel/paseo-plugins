@@ -232,10 +232,14 @@ export class PlanRequests {
     if (!paseo || this.stopped) return;
     const startedAt = new Date().toISOString();
     const kept = await this.deps.drained?.() ?? null;
-    const agents = (await ticketAgents(this.deps.agentDirectory)).filter((agent) => !kept || kept.has(agent.issueId));
+    const live = await ticketAgents(this.deps.agentDirectory);
+    const agents = live.filter((agent) => !kept || kept.has(agent.issueId));
     const trusted = new Set(await this.deps.apps.ids());
     const apps = [...trusted].sort().join(",");
     const previous = await this.load();
+    // A live agent the drained host skips keeps its receipts and pending file: should its ticket be
+    // kept again, a request it already had is not delivered twice.
+    const skipped = Object.fromEntries(live.flatMap((agent) => !agents.includes(agent) && previous[agent.id] ? [[agent.id, previous[agent.id]]] : []));
     const checked = agents.map((agent) => previous[agent.id]?.checkedAt).filter((at): at is string => typeof at === "string").sort()[0] ?? startedAt;
     const since = new Date(Date.parse(checked) - SKEW_MS).toISOString();
     const stamps = agents.length ? await this.deps.linear.planRequestStamps(agents.map((agent) => agent.issueId), since) : new Map<string, PlanRequestStamp>();
@@ -246,11 +250,11 @@ export class PlanRequests {
       // The agents this poll finished keep what it saw, the rest what they had: after a refusal
       // part way (the budget pause), the next poll goes on where this one stopped instead of reading
       // every ticket again.
-      if (Object.keys(next).length) await this.save({ ...Object.fromEntries(agents.flatMap((agent) => previous[agent.id] ? [[agent.id, previous[agent.id]]] : [])), ...next });
+      if (Object.keys(next).length) await this.save({ ...skipped, ...Object.fromEntries(agents.flatMap((agent) => previous[agent.id] ? [[agent.id, previous[agent.id]]] : [])), ...next });
       throw error;
     }
-    await this.save(next);
-    await this.removeStale(new Set(agents.map((agent) => agent.id)));
+    await this.save({ ...skipped, ...next });
+    await this.removeStale(new Set(live.map((agent) => agent.id)));
     this.lastError = null;
   }
 
