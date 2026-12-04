@@ -1758,6 +1758,32 @@ extension check and the fingerprint only (to try a hook before installing it); t
 uses omp's own setup. Every run writes the result file; point `PASEO_HOME` at a temporary
 directory to keep a trial out of the ops digest.
 
+**omp update gate.** The daily omp auto-update
+([`ops/omp-auto-update`](ops/omp-auto-update), one file for agents-hh, server087 and the Mac,
+linked from `~/.paseo/bin/omp-auto-update`) runs `scripts/planning-smoke.mjs --omp <omp>` once
+before and once after `omp update`. Exit 0 is a pass, 1 a fail; any other exit, or no node, omp or
+script, is unknown. Only a pass before and no pass after counts as an update that broke planning:
+it is rolled back like a failed model smoke test (agents-hh before the broker restart, server087
+by restoring the backed-up binary; the Mac fails and Homebrew keeps the previous keg), the
+restored binary is checked again, and the run ends `failed` in `~/.paseo/omp-update/status.json`
+(the Mac also notifies). A failing or unknown baseline never blocks an update. Every `updated`
+status ends with `planning gate: before <result> (<why>), after <result>`; the script's output
+goes to `~/.paseo/omp-update/update.log`. To see which node, omp and script a host's timer would
+use, without updating anything:
+
+```sh
+systemd-run --user --wait --pipe bash ~/.paseo/bin/omp-auto-update --gate-check   # Linux
+env -i HOME="$HOME" /bin/bash ~/.paseo/bin/omp-auto-update --gate-check          # Mac
+```
+
+It prints `pass|fail|unknown: <why> (omp …, node …, script …)`. node comes from the PATH, else
+`~/.local/share/mise/shims/node` or `/opt/homebrew/bin/node`; the script from
+`~/dev/paseo-plugins` (`PASEO_PLUGINS_DIR` overrides). Tests: `python3 -m unittest
+ops/test_omp_auto_update.py` (stub host, no real update). To turn the gate off on a host, point
+`~/.paseo/bin/omp-auto-update` back at the copy saved when it was linked
+(`omp-auto-update.bak-<date>`). Rolling back the change: restore those links first, then revert
+the merge; a revert first leaves the hosts' links pointing at a missing file.
+
 **`plan-ready`.** Every approved plan adds the `plan-ready` label: always for a split or
 “Approve, implement later”, and with status write-back on for Plannotator and panel approvals,
 where a new review round or a plan sent back removes it again. It is the plugin's own marker
@@ -4716,6 +4742,9 @@ that the kind got at least twice as rare, reopening it otherwise.
 - Credentials, read only: `~/.paseo/linear-tickets/credentials.json` (the key: reads and the
   document) and `~/.paseo/linear-tickets/agent-app/token.json` (the Paseo app: the notification
   comment; used only while valid for 5 more minutes, never refreshed by the digest).
+- `~/.paseo/bin/omp-auto-update` (also on agents-hh and the Mac): symlink to
+  `ops/omp-auto-update`, the daily omp update with its planning gate ("omp update gate", after
+  the planning smoke check above).
 
 **Mac.** The server can only ask the Mac for its snapshot: the restricted key's forced command
 runs `~/.paseo/bin/paseo-ops-digest.py --agents-json`, whatever the server sends. That file is a
