@@ -137,7 +137,7 @@ function drainFor(home: string, daemon: FakeDaemon, options: {
   request?: RequestLike;
   settings?: ActivationSettings;
   sessionFor?: (agentId: string) => Promise<{ closed?: boolean } | null>;
-  ticketState?: (issueId: string) => Promise<{ statusType: string } | null>;
+  ticketStates?: (issueIds: string[]) => Promise<Map<string, { statusType: string }>>;
   ghosts?: (agents: FakeAgent[]) => Promise<Set<string>>;
   resumeSnapshot?: (issueId: string) => Promise<ActivationResume | null>;
   now?: () => number;
@@ -146,7 +146,7 @@ function drainFor(home: string, daemon: FakeDaemon, options: {
     settings: { read: async () => settingsFor(options.settings ?? { mode: "remote", peer: PEER }) },
     paseo: () => daemon.paseo,
     sessionFor: options.sessionFor,
-    ticketState: options.ticketState,
+    ticketStates: options.ticketStates,
     now: options.now,
     request: options.request ?? fakeRequest().request,
     home, host: "mac", log: () => {},
@@ -259,7 +259,7 @@ test("ownership is retired for a finished ticket, an archived or failed root, or
   const { request, calls } = fakeRequest();
   const drain = drainFor(home, daemon, {
     request,
-    ticketState: async (issueId) => (statuses[issueId] ? { statusType: statuses[issueId] } : null),
+    ticketStates: async (issueIds) => new Map(issueIds.filter((id) => statuses[id]).map((id) => [id, { statusType: statuses[id] }])),
     sessionFor: async (agentId) => (agentId === "a-closed" ? { closed: true } : null),
   });
   await drain.readyNow();
@@ -274,30 +274,98 @@ test("ownership is retired for a finished ticket, an archived or failed root, or
   assert.equal(calls.filter((call) => call.url === `${PEER}/activation`).length, 1);
 });
 
-test("a kept ticket's state is read once per window, a finished one never again, and an unread one keeps its agent (TUC-3779)", async (t) => {
+test("kept tickets' states are read in one request per window, a finished one never again (TUC-3779)", async (t) => {
   const home = await withHome(t);
-  const statuses: Record<string, string> = { i1: "started", i2: "started" };
-  const reads: string[] = [];
+  const ids = Array.from({ length: 13 }, (_, i) => `i${i + 1}`);
+  const statuses: Record<string, string> = Object.fromEntries(ids.map((id) => [id, "started"]));
+  const requests: string[][] = [];
+  const fail = { read: false };
   const clock = { now: Date.parse("2026-12-04T12:00:00Z") };
-  const daemon = fakeDaemon([{ id: "a1", issueId: "i1", status: "idle" }, { id: "a2", issueId: "i2", status: "idle" }]);
+  const daemon = fakeDaemon(ids.map((issueId) => ({ id: `a-${issueId}`, issueId, status: "idle" as const })));
   const drain = drainFor(home, daemon, {
     now: () => clock.now,
-    ticketState: async (issueId) => { reads.push(issueId); return statuses[issueId] ? { statusType: statuses[issueId] } : null; },
+    ticketStates: async (issueIds) => {
+      requests.push([...issueIds].sort());
+      if (fail.read) throw new Error("Linear unreachable");
+      return new Map(issueIds.filter((id) => statuses[id]).map((id) => [id, { statusType: statuses[id] }]));
+    },
   });
   await drain.readyNow();
-  for (let i = 0; i < 3; i++) assert.deepEqual([...(await drain.ownedTickets())!].sort(), ["i1", "i2"]);
-  assert.ok(await drain.ownerFor("i1"));
-  assert.deepEqual(reads.sort(), ["i1", "i2"], "one read per kept ticket inside the window");
+  // An hour of one-minute claim sweeps, each also asking ownership of a few tickets.
+  for (let minute = 0; minute < 60; minute++, clock.now += 60_000) {
+    assert.equal((await drain.ownedTickets())!.size, 13);
+    for (const id of ["i1", "i5", "i13"]) assert.ok(await drain.ownerFor(id));
+  }
+  assert.equal(requests.length, 12, "one request per 5-minute window");
+  assert.ok(requests.every((batch) => batch.length === 13), "every kept ticket in it");
   statuses.i1 = "completed";
   delete statuses.i2;
-  clock.now += 4 * 60_000;
-  assert.ok(await drain.ownerFor("i1"), "finished inside the window: retired once the window ends");
-  clock.now += 2 * 60_000;
-  reads.length = 0;
+  requests.length = 0;
   assert.equal(await drain.ownerFor("i1"), null, "a finished ticket is retired");
-  assert.ok(await drain.ownerFor("i2"), "an unread state keeps the agent");
-  assert.ok(await drain.ownerFor("i2"));
-  assert.deepEqual(reads.sort(), ["i1", "i2", "i2", "i2"], "the finished state is kept; an unread one is read again");
+  assert.ok(await drain.ownerFor("i2"), "a ticket missing from the result keeps its agent");
+  clock.now += 5 * 60_000;
+  assert.equal((await drain.ownedTickets())!.size, 12);
+  assert.deepEqual(requests.map((batch) => batch.includes("i1")), [true, false], "the finished state is never read again");
+  fail.read = true;
+  statuses.i3 = "canceled";
+  clock.now += 5 * 60_000;
+  assert.ok(await drain.ownerFor("i3"), "a failed read keeps every agent");
+  fail.read = false;
+  assert.equal(await drain.ownerFor("i3"), null, "and is retried on the next question");
+  assert.equal(requests.length, 4);
+});
+
+test("overlapping sweeps and ownership questions share one state read in flight; its answer is final for all of them (TUC-3779)", async (t) => {
+  const home = await withHome(t);
+  const ids = ["i1", "i2", "i3"];
+  const requests: string[][] = [];
+  const clock = { now: Date.parse("2026-12-04T12:00:00Z") };
+  // Executor form: the plugin's TypeScript lib predates Promise.withResolvers.
+  let gate: { open: (states: Map<string, { statusType: string }>) => void } | null = null;
+  // Holds each caller at its first thread lookup until all four callers wait, so they reach the state read together.
+  let barrier: { calls: number; release: () => void; held: Promise<void> } | null = null;
+  const daemon = fakeDaemon(ids.map((issueId) => ({ id: `a-${issueId}`, issueId, status: "idle" as const })));
+  const drain = drainFor(home, daemon, {
+    now: () => clock.now,
+    sessionFor: async () => {
+      if (barrier && ++barrier.calls === 4) barrier.release();
+      if (barrier) await barrier.held;
+      return null;
+    },
+    ticketStates: (issueIds) => {
+      requests.push([...issueIds].sort());
+      if (!gate) return Promise.resolve(new Map(issueIds.map((id) => [id, { statusType: "started" }])));
+      return new Promise((resolve) => { gate!.open = resolve; });
+    },
+  });
+  await drain.readyNow();
+  assert.equal((await drain.ownedTickets())!.size, 3);
+  requests.length = 0;
+
+  // The window expires; a claim sweep and two ownership questions overlap while Linear is slow.
+  clock.now += 5 * 60_000;
+  gate = { open: () => assert.fail("no read started") };
+  let release = () => {};
+  barrier = { calls: 0, release: () => release(), held: new Promise<void>((resolve) => { release = resolve; }) };
+  const pending = [drain.ownedTickets(), drain.ownerFor("i1"), drain.ownerFor("i2"), drain.ownedTickets()] as const;
+  await barrier.held;
+  barrier = null;
+  // Released callers reach the read through microtasks only; one event-loop turn lets all of them arrive.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [ids], "one read for all of them");
+  gate.open(new Map([["i1", { statusType: "completed" }], ["i2", { statusType: "started" }]]));
+  const [sweep, first, second, again] = await Promise.all(pending);
+  assert.deepEqual([...sweep!].sort(), ["i2", "i3"], "the finished ticket is retired for every waiter");
+  assert.equal(first, null);
+  assert.ok(second);
+  assert.deepEqual([...again!].sort(), ["i2", "i3"]);
+
+  // The next window reads only the open tickets; the finished one stays finished.
+  gate = null;
+  clock.now += 5 * 60_000;
+  assert.deepEqual([...(await drain.ownedTickets())!].sort(), ["i2", "i3"]);
+  assert.deepEqual(requests.slice(1), [["i2", "i3"]]);
+  assert.equal(await drain.ownerFor("i1"), null);
 });
 
 test("an allowlisted root whose thread was closed is retired and released from the claims", async (t) => {

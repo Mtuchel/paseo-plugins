@@ -142,9 +142,11 @@ export type DrainDeps = {
   paseo: () => PaseoApi | null;
   // The newest Linear thread of an agent, to retire an agent whose thread was closed.
   sessionFor?: (agentId: string) => Promise<{ closed?: boolean } | null>;
-  // The ticket's Linear state, to retire a finished ticket (done or canceled). Unread or missing
-  // reads keep the agent: only a finished ticket retires it.
-  ticketState?: (issueId: string) => Promise<{ statusType: string } | null>;
+  // The kept tickets' Linear states, read together, to retire a finished ticket (done or
+  // canceled). Archived tickets must be included: a finished ticket is often archived before the
+  // next read. A failed read or a ticket missing from the result keeps the agent: only a finished
+  // ticket retires it.
+  ticketStates?: (issueIds: string[]) => Promise<Map<string, { statusType: string }>>;
   deliver?: (paseo: PaseoApi, agentId: string, message: string, origin: DeliveryOrigin, replies: PermissionReplies) => Promise<DeliveryResult>;
   replies?: PermissionReplies;
   request?: RequestLike;
@@ -247,6 +249,9 @@ export class DrainRouter implements ActivationSink {
   private sweeping = false;
   // The kept tickets' last state reads (liveAllowlisted): finished for good, or open as of `at`.
   private readonly ticketStates = new Map<string, { finished: boolean; at: number }>();
+  // The state read in flight per ticket: overlapping sweeps and ownership questions wait for it
+  // instead of reading the same tickets again.
+  private readonly stateReads = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: DrainDeps) {
     this.home = deps.home ?? activationDirectory();
@@ -622,23 +627,31 @@ export class DrainRouter implements ActivationSink {
       if (!known || agent.createdAt > known.createdAt) byIssue.set(entry.issueId, { id: agent.id, ...entry, createdAt: agent.createdAt });
     }
     const owned = [...byIssue.values()];
-    const finished = new Set<string>();
-    if (this.deps.ticketState) {
-      for (const entry of owned) if (await this.finished(entry.issueId)) finished.add(entry.issueId);
-    }
+    const finished = await this.finished(owned.map((entry) => entry.issueId));
     return owned.filter((entry) => !finished.has(entry.issueId)).map(({ createdAt: _createdAt, ...entry }) => entry);
   }
 
-  // Whether a kept ticket is finished (done or canceled), read through the cache above. An unread
-  // or missing state is not cached and keeps the agent: only a finished ticket retires it.
-  private async finished(issueId: string): Promise<boolean> {
-    const known = this.ticketStates.get(issueId);
-    if (known && (known.finished || this.now() - known.at < TICKET_STATE_TTL_MS)) return known.finished;
-    const state = await this.deps.ticketState!(issueId).catch(() => null);
-    if (!state) return false;
-    const finished = FINISHED_TICKET.has(state.statusType);
-    this.ticketStates.set(issueId, { finished, at: this.now() });
-    return finished;
+  // Which kept tickets are finished (done or canceled), read through the cache above: the tickets
+  // whose cached state expired and that no read in flight covers are read in one request. A ticket
+  // missing from the result (deleted or invisible) counts as open until its window ends; a failed
+  // read caches nothing and keeps every agent.
+  private async finished(issueIds: string[]): Promise<Set<string>> {
+    const now = this.now();
+    const stale = issueIds.filter((id) => {
+      if (this.stateReads.has(id)) return false;
+      const known = this.ticketStates.get(id);
+      return !known || (!known.finished && now - known.at >= TICKET_STATE_TTL_MS);
+    });
+    if (stale.length && this.deps.ticketStates) {
+      const read: Promise<void> = this.deps.ticketStates(stale).then((states) => {
+        for (const id of stale) this.ticketStates.set(id, { finished: FINISHED_TICKET.has(states.get(id)?.statusType ?? ""), at: now });
+      }, () => undefined).finally(() => {
+        for (const id of stale) this.stateReads.delete(id);
+      });
+      for (const id of stale) this.stateReads.set(id, read);
+    }
+    await Promise.all(new Set(issueIds.flatMap((id) => this.stateReads.get(id) ?? [])));
+    return new Set(issueIds.filter((id) => this.ticketStates.get(id)?.finished));
   }
 
   // The ticket of an agent this host knows, for the resume guard (activation-guard.ts). An entry
