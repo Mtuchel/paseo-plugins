@@ -540,8 +540,8 @@ export const ISSUE_CORE_QUERY = `query issueCore($id: String!) {
 // `status`: the workflow state's name ("In Review"); `statusType` its kind ("started").
 export type IssueStatus = { status: string; statusType: string; completedAt: string | null };
 export const ISSUE_STATUSES_BATCH = 250;
-export const ISSUE_STATUSES_QUERY = `query issueStatuses($ids: [ID!]!, $first: Int!) {
-  issues(first: $first, filter: { id: { in: $ids } }) { nodes { id state { name type } completedAt } }
+export const ISSUE_STATUSES_QUERY = `query issueStatuses($ids: [ID!]!, $first: Int!, $includeArchived: Boolean = false) {
+  issues(first: $first, includeArchived: $includeArchived, filter: { id: { in: $ids } }) { nodes { id state { name type } completedAt } }
 }`;
 // The attachments of many tickets in one request: pull request discovery and the stack policy
 // read them for each linkless ticket of a poll (pr-watch.ts). `includeArchived`: a handed-over
@@ -3092,13 +3092,15 @@ export class LinearService {
     });
   }
 
-  // State name, type and completion time of up to 250 issues per request. Deleted, archived or
-  // invisible issues are absent from the result. Issues the app cannot see are read again with the key.
-  async issueStatuses(ids: string[]): Promise<Map<string, IssueStatus>> {
+  // State name, type and completion time of up to 250 issues per request. Deleted, invisible and,
+  // unless `includeArchived`, archived issues are absent from the result. Issues the app cannot see
+  // are read again with the key.
+  async issueStatuses(ids: string[], options: { includeArchived?: boolean } = {}): Promise<Map<string, IssueStatus>> {
     const result = new Map<string, IssueStatus>();
     for (let start = 0; start < ids.length; start += ISSUE_STATUSES_BATCH) {
       const chunk = ids.slice(start, start + ISSUE_STATUSES_BATCH);
-      const data = record(await this.read(ISSUE_STATUSES_QUERY, { ids: chunk, first: chunk.length }, (found) => connection(record(found.issues ?? {})).nodes.length === new Set(chunk).size));
+      const variables = { ids: chunk, first: chunk.length, ...(options.includeArchived ? { includeArchived: true } : {}) };
+      const data = record(await this.read(ISSUE_STATUSES_QUERY, variables, (found) => connection(record(found.issues ?? {})).nodes.length === new Set(chunk).size));
       for (const node of connection(record(data.issues ?? {})).nodes.map((item) => record(item))) {
         const state = record(node.state ?? {});
         result.set(label(node.id), { status: label(state.name), statusType: label(state.type), completedAt: label(node.completedAt) || null });

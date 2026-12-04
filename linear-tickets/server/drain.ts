@@ -143,7 +143,8 @@ export type DrainDeps = {
   // The newest Linear thread of an agent, to retire an agent whose thread was closed.
   sessionFor?: (agentId: string) => Promise<{ closed?: boolean } | null>;
   // The kept tickets' Linear states, read together, to retire a finished ticket (done or
-  // canceled). A failed read or a ticket missing from the result keeps the agent: only a finished
+  // canceled). Archived tickets must be included: a finished ticket is often archived before the
+  // next read. A failed read or a ticket missing from the result keeps the agent: only a finished
   // ticket retires it.
   ticketStates?: (issueIds: string[]) => Promise<Map<string, { statusType: string }>>;
   deliver?: (paseo: PaseoApi, agentId: string, message: string, origin: DeliveryOrigin, replies: PermissionReplies) => Promise<DeliveryResult>;

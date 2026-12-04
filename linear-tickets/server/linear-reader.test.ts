@@ -275,6 +275,31 @@ test("the status batch asks for exactly the rows of its chunk (AC-11): two ids s
   assert.deepEqual(keyCalls, []);
 });
 
+test("the status batch includes archived tickets only when asked: a drained host's finished, archived ticket still reads as completed (TUC-3779)", async () => {
+  assert.match(ISSUE_STATUSES_QUERY, /\$includeArchived: Boolean = false\)/);
+  assert.match(ISSUE_STATUSES_QUERY, /issues\(first: \$first, includeArchived: \$includeArchived, filter: \{ id: \{ in: \$ids \} \}\)/);
+  // Linear's semantics: ID_A is completed and archived, ID_B open; archived rows only with includeArchived.
+  const asked: Record<string, unknown>[] = [];
+  const answer = (variables: Record<string, unknown>) => ({ issues: { nodes: [
+    ...(variables.includeArchived === true ? [{ id: ID_A, state: { name: "Done", type: "completed" }, completedAt: "2026-12-04T21:00:00Z" }] : []),
+    { id: ID_B, state: { name: "In Progress", type: "started" }, completedAt: null },
+  ] } });
+  const { linear } = service(
+    { query: (query, variables) => { assert.equal(query, ISSUE_STATUSES_QUERY); asked.push(variables); return Promise.resolve(answer(variables)); } },
+    (_query, variables) => answer(variables),
+  );
+
+  const archived = await linear.issueStatuses([ID_A, ID_B], { includeArchived: true });
+  assert.equal(archived.get(ID_A)?.statusType, "completed", "the archived finished ticket is returned");
+  assert.equal(archived.get(ID_B)?.statusType, "started");
+  assert.deepEqual(asked, [{ ids: [ID_A, ID_B], first: 2, includeArchived: true }]);
+
+  asked.length = 0;
+  const plain = await linear.issueStatuses([ID_A, ID_B]);
+  assert.equal(plain.has(ID_A), false, "callers that do not ask keep excluding archived tickets");
+  assert.deepEqual(asked[0], { ids: [ID_A, ID_B], first: 2 });
+});
+
 // TUC-2225: the per-poll and per-pass reads of many tickets' attachments and watch states.
 const uuids = (count: number) => Array.from({ length: count }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
 
