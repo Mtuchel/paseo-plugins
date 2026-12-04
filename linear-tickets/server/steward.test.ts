@@ -360,6 +360,8 @@ async function passFixture(t: any, over: {
   manualInventory?: () => Promise<ManualTask[]>;
   ownerInventory?: () => Promise<{ id: string; parentId: string; identifier: string }[]>;
   responsibility?: StewardDeps["responsibility"];
+  // A draining host's kept tickets (StewardDeps.drained); omitted: not draining.
+  drained?: Set<string>;
 } = {}) {
   t.mock.method(console, "error", () => {});
   t.mock.method(console, "log", () => {});
@@ -372,7 +374,7 @@ async function passFixture(t: any, over: {
     dueDates: [] as string[], moves: [] as string[], labels: [] as string[], archives: [] as string[],
     completionUrls: [] as string[][],
     comments: [] as string[], cards: [] as string[],
-    issueReads: [] as { states?: string[]; labels?: string[]; ids?: string[] }[],
+    issueReads: [] as { teamKeys?: string[]; states?: string[]; labels?: string[]; ids?: string[] }[],
     continuations: [] as { issueId: string; agentId: string; operationId: string; text: string }[],
     admissions: [] as unknown[][], startOptions: [] as Parameters<TicketStarter["start"]>[3][],
     // The pass's agent registry reads (`sessions.watchdogRoots`): one per pass after the fix,
@@ -405,7 +407,7 @@ async function passFixture(t: any, over: {
     store,
     linear: {
       trustedAppIds: async () => ["app1"],
-      stewardIssues: async (input: { states?: string[] } = {}) => {
+      stewardIssues: async (input: { teamKeys?: string[]; states?: string[] } = {}) => {
         calls.issueReads.push(input);
         return input.states?.length ? over.stateIssues ?? [] : over.issues ?? [];
       },
@@ -483,6 +485,7 @@ async function passFixture(t: any, over: {
     settings: { read: async () => stewardSettings(over.cap) } as any,
     planned: { has: async () => { if (over.gateReadError === "planned") throw new Error("parked plan store unreadable"); return over.planned ?? false; } },
     owner: async (issueId: string) => (typeof over.owner === "function" ? over.owner(issueId) : over.owner ?? "here"),
+    drained: over.drained ? async () => over.drained ?? null : undefined,
     pulls: async () => over.pullStates ?? new Map(),
     // The fresh read a successor start makes: every recorded open pull request still open unless
     // the test says otherwise.
@@ -636,6 +639,21 @@ test("the check runs only when due, before the pass's actions, never on a queue-
   state.due = true;
   await f.build().tickQueueBlockers(f.paseo, stewardSettings());
   assert.equal(rec.runs.length, 1, "a queue-blocker pass never runs it");
+});
+
+test("a draining host reads only its kept tickets, by id, and moves only them (TUC-3779)", async (t) => {
+  const issues = [ticketIssue(), ticketIssue({ id: "i2", identifier: "ENG-2" })];
+  const asked: string[] = [];
+  const f = await passFixture(t, {
+    issues, records: [recordFor("i1", "ENG-1"), recordFor("i2", "ENG-2")], drained: new Set(["i1"]),
+    owner: (issueId) => { asked.push(issueId); return "here"; },
+  });
+  await f.seed("i1", "ENG-1", { situation: "stalled", since: at(120) });
+  await f.seed("i2", "ENG-2", { situation: "stalled", since: at(120) });
+  await f.pass();
+  assert.deepEqual(f.calls.issueReads.map((read) => [read.teamKeys, read.ids, read.states]), [[[], ["i1"], undefined]], "one id read: no team, delegate or Needs-input read, no other tracked ticket");
+  assert.deepEqual(f.calls.restarts, ["i1"], "the peer moves the rest");
+  assert.deepEqual(asked, [], "the kept set answers ownership; no per-ticket read");
 });
 
 test("an exhausted restart budget launches a bounded diagnosis instead of asking the owner", async (t) => {

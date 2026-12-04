@@ -111,6 +111,10 @@ export type StewardDeps = {
   settings: Pick<Settings, "read">;
   // Which host owns a ticket's automatic work (activation-guard.ts ticketOwnership).
   owner: (issueId: string) => Promise<HostOwnership>;
+  // On a draining host (activation "remote"), the tickets its kept agents still own: the only ones
+  // it may move (drain.ts ownedTickets, read once per pass). Null: this host is not draining, and
+  // ownership is asked per ticket.
+  drained?: () => Promise<Set<string> | null>;
   // The pull request watch's own state for the tickets' recorded pull requests (pr-watch.ts
   // `Seen`), and the complete fresh pull-request inventory of one ticket for a verdict's close
   // (pr-watch.ts `completionPulls`): every attached and recorded pull request, across all of its
@@ -1078,7 +1082,14 @@ export class Steward {
     const deferred = [...inventory].filter((id) => !watched.has(id) && settledClosed(file.tickets[id])
       && (options.queueBlockers === true || now - (this.closedReadAt.get(id) ?? -Infinity) < CLOSED_RECHECK_MS));
     for (const id of deferred) inventory.delete(id);
-    const all = await this.deps.linear.stewardIssues({ teamKeys: settings.dispatch.teamKeys, labels: labelNames, appIds, ids: [...inventory], queueBlockers: options.queueBlockers === true });
+    // A draining host moves only the tickets its kept agents still own (README, "Drain one host
+    // into another"); the destination's steward reads and moves every other one. So its pass reads
+    // just those, by id: not the teams' label, delegate and state reads, and not the tickets an
+    // earlier pass tracked here (TUC-3779: a drained host re-read ~1,450 tickets every pass).
+    const drained = options.queueBlockers === true ? null : await this.deps.drained?.() ?? null;
+    if (drained) for (const id of inventory) if (!drained.has(id)) inventory.delete(id);
+    const teamKeys = drained ? [] : settings.dispatch.teamKeys;
+    const all = await this.deps.linear.stewardIssues({ teamKeys, labels: labelNames, appIds, ids: [...inventory], queueBlockers: options.queueBlockers === true });
     if (options.queueBlockers !== true) {
       for (const id of inventory) {
         if (settledClosed(file.tickets[id])) this.closedReadAt.set(id, now);
@@ -1090,8 +1101,8 @@ export class Steward {
     // root, so none of the reads above returns it -- and every consumer of the state needs a record
     // that does not exist. Read the configured teams' Needs-input tickets by state so the pass can
     // judge them: a state nothing live backs is a defect it clears (classifyTicket, "wait-stale").
-    const waitingStates = settings.steward.enabled && options.queueBlockers !== true
-      ? await this.deps.linear.stewardIssues({ teamKeys: settings.dispatch.teamKeys, labels: [], appIds: [], ids: [], states: [NEEDS_INPUT_STATE] })
+    const waitingStates = settings.steward.enabled && options.queueBlockers !== true && !drained
+      ? await this.deps.linear.stewardIssues({ teamKeys, labels: [], appIds: [], ids: [], states: [NEEDS_INPUT_STATE] })
       : [];
     const reachable = new Map(all.map((issue) => [issue.id, issue]));
     for (const issue of waitingStates) if (!reachable.has(issue.id)) reachable.set(issue.id, issue);
@@ -1104,7 +1115,8 @@ export class Steward {
     const candidates: Candidate[] = [];
     for (const issue of inScope) {
       if (!this.alive()) return;
-      if (await this.deps.owner(issue.id).catch(() => "unknown" as HostOwnership) !== "here") continue;
+      const here = drained ? drained.has(issue.id) : await this.deps.owner(issue.id).catch(() => "unknown" as HostOwnership) === "here";
+      if (!here) continue;
       const ticket = file.tickets[issue.id] ?? null;
       const { facts, check } = await this.facts(issue, paseo, { names, roots, record: recordOf.get(issue.id) ?? null, parent: parentOf.get(issue.id) ?? null, watchdog, needsYou, handed, pulls, now, ticket, settings });
       candidates.push({ issue, facts, situation: classifyTicket(facts), ticket: ticket ?? newTicket(issue.identifier, this.iso(now)), check, roots: roots.get(issue.id)?.roots ?? [] });

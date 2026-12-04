@@ -140,12 +140,14 @@ function drainFor(home: string, daemon: FakeDaemon, options: {
   ticketState?: (issueId: string) => Promise<{ statusType: string } | null>;
   ghosts?: (agents: FakeAgent[]) => Promise<Set<string>>;
   resumeSnapshot?: (issueId: string) => Promise<ActivationResume | null>;
+  now?: () => number;
 } = {}) {
   return new DrainRouter({
     settings: { read: async () => settingsFor(options.settings ?? { mode: "remote", peer: PEER }) },
     paseo: () => daemon.paseo,
     sessionFor: options.sessionFor,
     ticketState: options.ticketState,
+    now: options.now,
     request: options.request ?? fakeRequest().request,
     home, host: "mac", log: () => {},
     // The process check has its own tests; these fixtures' in-memory agents have no process.
@@ -270,6 +272,32 @@ test("ownership is retired for a finished ticket, an archived or failed root, or
   assert.equal(await drain.ownerFor("i6"), null, "a root whose thread was closed is retired");
   assert.deepEqual(await drain.take({ kind: "reply", issueId: "i2", identifier: "TUC-2", sessionId: "s2", text: "Anything left?" }), { peer: "server087" }, "new work for a finished ticket goes to the peer");
   assert.equal(calls.filter((call) => call.url === `${PEER}/activation`).length, 1);
+});
+
+test("a kept ticket's state is read once per window, a finished one never again, and an unread one keeps its agent (TUC-3779)", async (t) => {
+  const home = await withHome(t);
+  const statuses: Record<string, string> = { i1: "started", i2: "started" };
+  const reads: string[] = [];
+  const clock = { now: Date.parse("2026-12-04T12:00:00Z") };
+  const daemon = fakeDaemon([{ id: "a1", issueId: "i1", status: "idle" }, { id: "a2", issueId: "i2", status: "idle" }]);
+  const drain = drainFor(home, daemon, {
+    now: () => clock.now,
+    ticketState: async (issueId) => { reads.push(issueId); return statuses[issueId] ? { statusType: statuses[issueId] } : null; },
+  });
+  await drain.readyNow();
+  for (let i = 0; i < 3; i++) assert.deepEqual([...(await drain.ownedTickets())!].sort(), ["i1", "i2"]);
+  assert.ok(await drain.ownerFor("i1"));
+  assert.deepEqual(reads.sort(), ["i1", "i2"], "one read per kept ticket inside the window");
+  statuses.i1 = "completed";
+  delete statuses.i2;
+  clock.now += 4 * 60_000;
+  assert.ok(await drain.ownerFor("i1"), "finished inside the window: retired once the window ends");
+  clock.now += 2 * 60_000;
+  reads.length = 0;
+  assert.equal(await drain.ownerFor("i1"), null, "a finished ticket is retired");
+  assert.ok(await drain.ownerFor("i2"), "an unread state keeps the agent");
+  assert.ok(await drain.ownerFor("i2"));
+  assert.deepEqual(reads.sort(), ["i1", "i2", "i2", "i2"], "the finished state is kept; an unread one is read again");
 });
 
 test("an allowlisted root whose thread was closed is retired and released from the claims", async (t) => {

@@ -320,6 +320,9 @@ export default function contribute(server: PluginServerContext) {
     watchdog: watchdogStore, manualTasks, needsYou, settings,
     // Which host owns a ticket's automatic work (activation-guard.ts ticketOwnership).
     owner: (issueId) => ticketOwner(issueId),
+    // Draining into a peer: the steward moves only the tickets the kept agents still own; an
+    // unknown set (no daemon, no seeded allowlist) moves none, as ticketOwnership answers.
+    drained: async () => (await settings.read()).activation.mode === "remote" ? await drain.ownedTickets() ?? new Set<string>() : null,
     // Cached PR facts for classification; completion separately checks the current,
     // full PR inventory across every attached, recorded and worktree repository.
     pulls: (urls) => pullRequests.pullStates(urls),
