@@ -19,8 +19,9 @@ function task(id: string, overrides: Partial<ManualTask> = {}): ManualTask {
 
 class FakeLinear {
   writes: string[] = [];
+  reads: string[][] = [];
   statuses = new Map<string, IssueStatus>();
-  async issueStatuses(ids: string[]) { return new Map(ids.filter((id) => this.statuses.has(id)).map((id) => [id, this.statuses.get(id)!])); }
+  async issueStatuses(ids: string[]) { this.reads.push(ids); return new Map(ids.filter((id) => this.statuses.has(id)).map((id) => [id, this.statuses.get(id)!])); }
   async addLabel(issueId: string, name: string) { this.writes.push(`+${name} ${issueId}`); }
   async comment(issueId: string, body: string) { this.writes.push(`comment ${issueId}: ${body}`); }
   async moveToReady(issueId: string) { this.writes.push(`ready ${issueId}`); return { changed: true }; }
@@ -29,11 +30,11 @@ class FakeLinear {
   async userUrl() { return OWNER; }
 }
 
-async function setup(tasks: ManualTask[], check?: (command: string, directories: string[]) => Promise<CheckResult>) {
+async function setup(tasks: ManualTask[], check?: (command: string, directories: string[]) => Promise<CheckResult>, drained?: () => Promise<Set<string> | null>) {
   const directory = await mkdtemp(join(tmpdir(), "paseo-manual-tasks-"));
   for (const item of tasks) await writeFile(join(directory, `${item.id}.json`), JSON.stringify(item));
   const linear = new FakeLinear();
-  const manual = new ManualTasks({ linear: linear as never, settings: { read: async () => settings }, check }, directory);
+  const manual = new ManualTasks({ linear: linear as never, settings: { read: async () => settings }, check, drained }, directory);
   const stored = async () => Object.fromEntries(await Promise.all((await readdir(directory)).map(async (name): Promise<[string, ManualTask]> => [name.replace(".json", ""), JSON.parse(await readFile(join(directory, name), "utf8"))])));
   return { directory, linear, manual, stored, cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
@@ -60,6 +61,26 @@ test("new manual tasks get the label and one owner mention per ticket, only once
     linear.writes.length = 0;
     await manual.poll();
     assert.deepEqual(linear.writes, []);
+  } finally { await cleanup(); }
+});
+
+test("a draining host reads, announces and settles only its kept tickets' manual tasks (TUC-3779)", async () => {
+  const kept = new Set<string>(["parent"]);
+  const { linear, manual, stored, cleanup } = await setup([
+    task("a", { announced: false }),
+    task("c", { announced: false, parentId: "other", parentIdentifier: "TUC-2" }),
+  ], undefined, async () => kept);
+  try {
+    for (const id of ["a", "c"]) linear.statuses.set(id, { status: "Todo", statusType: "unstarted", completedAt: null });
+    await manual.poll();
+    assert.deepEqual(linear.reads, [["a"]], "the peer's ticket's task is not read");
+    assert.deepEqual(linear.writes, ["+paseo-manual a", `comment parent: ${OWNER} A manual task needs you on this ticket:\n- [A](https://linear.app/x/issue/a) Do a (due now)`]);
+    assert.equal((await stored()).c.announced, false, "and stays for its owner");
+
+    // An empty kept set (what an unreadable one becomes) keeps nothing.
+    kept.clear();
+    await manual.poll();
+    assert.equal(linear.reads.length, 1);
   } finally { await cleanup(); }
 });
 

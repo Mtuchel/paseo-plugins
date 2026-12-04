@@ -173,6 +173,30 @@ test("progress ends a cycle; at most two cycles start per rolling day, then the 
   await h.cleanup();
 });
 
+test("a draining host's watchdog neither judges nor reads tickets it no longer keeps (TUC-3779)", async (t) => {
+  quiet(t);
+  const h = await harness();
+  const kept = new Set<string>();
+  h.deps.drained = async () => kept;
+  let reads = 0;
+  const linear = h.deps.linear;
+  h.deps.linear = {
+    ...linear,
+    issueWatchState: async (...args: Parameters<typeof linear.issueWatchState>) => { reads++; return linear.issueWatchState(...args); },
+    issueWatchStates: async (...args: Parameters<typeof linear.issueWatchStates>) => { reads++; return linear.issueWatchStates(...args); },
+  };
+  await h.poll(46);
+  assert.equal(h.acts.length, 0, "a silent root of a ticket the peer owns is left alone");
+  assert.equal(reads, 0, "and its state is not read");
+  assert.equal(h.comments.length, 0);
+
+  kept.add(ISSUE.id);
+  await h.poll(52);
+  assert.deepEqual(h.acts.map((act) => act.action), ["steer"], "a kept ticket is still recovered");
+  assert.ok(reads > 0);
+  await h.cleanup();
+});
+
 test("owner waits, holds, plan reviews, subagents, vetoes and unreadable evidence keep the watchdog's hands off", async (t) => {
   quiet(t);
   const cases: { name: string; change: (h: Harness) => void | Promise<void> }[] = [

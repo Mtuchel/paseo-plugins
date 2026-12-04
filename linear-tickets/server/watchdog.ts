@@ -576,6 +576,10 @@ export type WatchdogDeps = {
   // The steward's escalation (steward.ts): the exhausted cycle's terminal step is an owner-visible
   // Needs-input item with options, not a bare owner mention. Absent: the plain mention stays.
   escalate?: (issueId: string, identifier: string, reason: string) => Promise<void>;
+  // Draining into a peer (activation.mode "remote"): the tickets this host keeps; every other
+  // ticket is the peer's to recover, so the pass neither judges nor reads it here (TUC-3779).
+  // Null: not draining.
+  drained?: () => Promise<Set<string> | null>;
   now?: () => number;
 };
 
@@ -639,6 +643,7 @@ export class Watchdog {
       }
       this.logged.delete("state");
       const roots = await this.deps.sessions.watchdogRoots();
+      const kept = await this.deps.drained?.() ?? null;
       for (const [issueId, ticket] of Object.entries(file.tickets)) {
         if (!ticket.cycle) continue;
         // A ticket in a cycle belongs to the watchdog this poll: its root, its recorded agent and
@@ -647,11 +652,11 @@ export class Watchdog {
         for (const record of poll.records) if (record.issueId === issueId && record.agentId) poll.reserved.add(record.agentId);
         for (const agent of roots.get(issueId)?.roots ?? []) poll.reserved.add(agent.id);
       }
-      const issues = [...new Set([...Object.keys(file.tickets), ...roots.keys()])];
+      const issues = [...new Set([...Object.keys(file.tickets), ...roots.keys()])].filter((id) => !kept || kept.has(id));
       // The pass screens its quiet tickets on one batched read of the ones with roots (see
       // exclusion): a falsely started cycle consumes recovery budget, so the snapshot is short-lived
       // and every effect re-checks its ticket fresh.
-      const screen: ScreenStates = { ids: [...roots.keys()], at: null, read: null };
+      const screen: ScreenStates = { ids: [...roots.keys()].filter((id) => !kept || kept.has(id)), at: null, read: null };
       for (const issueId of issues) {
         if (!this.alive()) return;
         try {
