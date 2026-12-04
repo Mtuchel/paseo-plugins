@@ -33,6 +33,12 @@ export const SEED_FILE = "activation-allowlist-seed.json";
 // Linear status types (issueState.statusType) that mean the ticket is finished: a root may no
 // longer keep owning it, and the peer starts whatever comes next for it.
 const FINISHED_TICKET = new Set(["completed", "canceled"]);
+// How long an open ticket's state read stands before ownership reads it again. Every ownership
+// question (each steward ticket, each session sweep's parent, each activation) asks about the
+// same few kept tickets, so one read per ticket per window is enough: a ticket finished inside the
+// window keeps its agent's ownership at most this long. A finished state is final and never
+// re-read (TUC-3779).
+const TICKET_STATE_TTL_MS = 5 * 60_000;
 // The daemon states of a root that may still own its ticket here: the turn-ended and
 // process-closed ones included. Paseo closes an agent that idles too long, and a root that merely
 // ended its turn or was closed while it waits for the next one is exactly the grandfathered case
@@ -239,6 +245,8 @@ export class DrainRouter implements ActivationSink {
   private timer: NodeJS.Timeout | null = null;
   private ready: Promise<void> | null = null;
   private sweeping = false;
+  // The kept tickets' last state reads (liveAllowlisted): finished for good, or open as of `at`.
+  private readonly ticketStates = new Map<string, { finished: boolean; at: number }>();
 
   constructor(private readonly deps: DrainDeps) {
     this.home = deps.home ?? activationDirectory();
@@ -616,12 +624,21 @@ export class DrainRouter implements ActivationSink {
     const owned = [...byIssue.values()];
     const finished = new Set<string>();
     if (this.deps.ticketState) {
-      for (const entry of owned) {
-        const state = await this.deps.ticketState(entry.issueId).catch(() => null);
-        if (state && FINISHED_TICKET.has(state.statusType)) finished.add(entry.issueId);
-      }
+      for (const entry of owned) if (await this.finished(entry.issueId)) finished.add(entry.issueId);
     }
     return owned.filter((entry) => !finished.has(entry.issueId)).map(({ createdAt: _createdAt, ...entry }) => entry);
+  }
+
+  // Whether a kept ticket is finished (done or canceled), read through the cache above. An unread
+  // or missing state is not cached and keeps the agent: only a finished ticket retires it.
+  private async finished(issueId: string): Promise<boolean> {
+    const known = this.ticketStates.get(issueId);
+    if (known && (known.finished || this.now() - known.at < TICKET_STATE_TTL_MS)) return known.finished;
+    const state = await this.deps.ticketState!(issueId).catch(() => null);
+    if (!state) return false;
+    const finished = FINISHED_TICKET.has(state.statusType);
+    this.ticketStates.set(issueId, { finished, at: this.now() });
+    return finished;
   }
 
   // The ticket of an agent this host knows, for the resume guard (activation-guard.ts). An entry

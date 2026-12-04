@@ -743,10 +743,13 @@ tickets, not unrelated new server work. Once an owner retires, later work goes t
 
 A root keeps ownership across normal turn endings, idle waits and an open ticket thread whose
 process was closed. It retires when archived, failed, confirmed as a processless ghost, its
-thread closes, or its ticket completes or is canceled. Existing agents on the destination keep
-their own replies and approvals even if the old host also claims that ticket; existing overlap
-is not resolved by stopping workers. Resuming a retired ticket root on the old host is refused,
-including a heartbeat or a manual resume; unrelated chats are unaffected.
+thread closes, or its ticket completes or is canceled; a ticket's state is read at most every 5
+minutes, so a finished ticket's root retires up to 5 minutes later. Existing agents on the
+destination keep their own replies and approvals even if the old host also claims that ticket;
+existing overlap is not resolved by stopping workers. Resuming a retired ticket root on the old
+host is refused, including a heartbeat or a manual resume; unrelated chats are unaffected. The
+old host's ticket steward reads and moves only the tickets its retained roots still own; the
+destination's steward handles every other ticket.
 
 New native threads, replies without a retained local owner, project work, parked-plan
 implementations and automatic replacements go to the destination's normal start gate,
