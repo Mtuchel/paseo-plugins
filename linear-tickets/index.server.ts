@@ -256,7 +256,7 @@ export default function contribute(server: PluginServerContext) {
   let pipelineServerId: string | null = null;
   void daemonServerId().then((id) => { pipelineServerId = id; });
   const drain = new DrainRouter({ settings, paseo: () => attachedPaseo, sessionFor: (agentId) => sessions.sessionFor(agentId), host: hostName, replies,
-    ticketState: async (issueId) => { const state = await linear.issueState(issueId).catch(() => null); return state ? { statusType: state.statusType } : null; },
+    ticketStates: (issueIds) => linear.issueStatuses(issueIds),
     watchdog: { history: (issueId, now) => watchdogStore.history(issueId, now), transferred: (issueId, identifier) => watchdogStore.transferred(issueId, identifier) },
     handover: { resumeSnapshot: (issueId) => handover.resumeSnapshot(issueId) } });
   const intake = new ActivationIntake({ settings, paseo: () => attachedPaseo, linear: () => linear, starter: () => starter, launcher: () => launcher, sessions: () => sessions, sessionFor: (agentId) => sessions.sessionFor(agentId), host: hostName, watchdog: watchdogStore, replies,
