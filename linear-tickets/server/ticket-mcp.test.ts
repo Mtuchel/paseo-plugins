@@ -17,6 +17,8 @@ import { LinearUsage } from "./linear-usage";
 import { RateBudget } from "./rate-budget";
 import { Settings } from "./settings";
 import { ticketMcpServer, writeTicketMcpScript } from "./ticket-mcp";
+import { callTicketTool, listTicketTools, toolParameters } from "../omp/linear-tickets-plan-first";
+import { z } from "zod";
 import { postedComments } from "./agent-records";
 
 // Launches save the ticket prompt for the plan advisor under PASEO_HOME; keep it out of the real one.
@@ -275,6 +277,9 @@ test("the MCP server reads, comments, moves and links only its own ticket over s
     assert.equal(guarded.isError, true, "the owner-wait state is never set by a status call");
     assert.match(guarded.text, /owner-wait state.*question to the owner/);
     assert.equal((await mcp.call("set_status", { status: "needs input" })).isError, true, "matched case-insensitively, like every status");
+    assert.equal((await mcp.call("set_status", { state: "Needs input" })).isError, true, "the state alias is guarded the same way");
+    assert.match((await mcp.call("set_status", {})).text, /set_status needs status/);
+    assert.equal((await mcp.call("set_status", { state: "in progress" })).text.includes("\"changed\": false"), true, "state is accepted as an alias of status");
     assert.equal((await mcp.call("set_status", { status: "in progress" })).text.includes("\"changed\": false"), true);
     const moved = await mcp.call("set_status", { status: "in review" });
     assert.equal(moved.isError, false);
@@ -1203,6 +1208,43 @@ test("recovery diagnostic verdicts enforce read-only decisions and bounded named
     assert.equal(record.nextCheckAt, nextCheckAt);
     assert.equal((await mcp.call("steward_verdict", { verdict: "replace", instruction: "Finish recorded PR" })).isError, true, "a second decision cannot replace the first");
   } finally { mcp.stop(); await rm(home, { recursive: true, force: true }); }
+});
+
+test("a recovery wait takes checkInSeconds, and each refusal names what is wrong", async () => {
+  const { home, script } = await host("paseo-linear-mcp-diagnostic-wait-");
+  const mcp = runServer(script, ["--issue", ISSUE_ID, "--paseo-home", home, "--verifier", "diagnostic-wait"], {});
+  const wait = { verdict: "wait", instruction: "Check CI", reason: "CI running" };
+  try {
+    assert.match((await mcp.call("steward_verdict", { ...wait, nextCheckAt: new Date(Date.now() - 90_000).toISOString() })).text, /nextCheckAt is 9\d s in the past .*checkInSeconds/);
+    assert.match((await mcp.call("steward_verdict", { ...wait, nextCheckAt: new Date(Date.now() + 10 * 60_000).toISOString() })).text, /s ahead, more than 300/);
+    assert.match((await mcp.call("steward_verdict", { ...wait, checkInSeconds: 20 })).text, /whole number from 30 to 300/);
+    assert.match((await mcp.call("steward_verdict", { ...wait, checkInSeconds: 60, nextCheckAt: new Date(Date.now() + 60_000).toISOString() })).text, /not both/);
+    const ask = { verdict: "ask_owner", reason: "Needs a production credential", question: "Which?" };
+    assert.match((await mcp.call("steward_verdict", { ...ask, options: "A\nB" })).text, /arrived as a single string/);
+    assert.match((await mcp.call("steward_verdict", { ...ask, options: ["1", "2", "3", "4", "5", "6", "7"] })).text, /holds 7/);
+    assert.match((await mcp.call("steward_verdict", { ...ask, options: ["short", "x".repeat(301)] })).text, /options\[1\] is 301 characters/);
+    const result = await mcp.call("steward_verdict", { ...wait, checkInSeconds: 120 });
+    assert.equal(result.isError, false, result.text);
+    const directory = join(home, "linear-tickets", "steward-verdicts", ISSUE_ID);
+    const record = JSON.parse(await readFile(join(directory, (await readdir(directory))[0]), "utf8"));
+    assert.equal(Date.parse(record.nextCheckAt) - Date.parse(record.at), 120_000, "the server computes the time from its own clock");
+  } finally { mcp.stop(); await rm(home, { recursive: true, force: true }); }
+});
+
+test("ask_owner options sent through the omp extension's schema reach the server as an array", async () => {
+  const { home, script } = await host("paseo-linear-mcp-verdict-options-");
+  const server = { command: process.execPath, args: [script, "--issue", ISSUE_ID, "--paseo-home", home, "--verifier", "marker-options"], env: {} };
+  try {
+    const verdict = listTicketTools(server).find((tool) => tool.name === "steward_verdict")!;
+    const parameters = toolParameters(z as never, verdict.inputSchema) as z.ZodType<Record<string, unknown>>;
+    assert.equal(parameters.safeParse({ verdict: "ask_owner", options: "A\nB" }).success, false, "one string is not an options list");
+    const args = parameters.parse({ verdict: "ask_owner", question: "Merge now?", options: ["Merge", "Wait for staging"] });
+    assert.deepEqual(args.options, ["Merge", "Wait for staging"]);
+    assert.equal(JSON.parse(await callTicketTool(server, "steward_verdict", args)).recorded, true);
+    const directory = join(home, "linear-tickets", "steward-verdicts", ISSUE_ID);
+    const record = JSON.parse(await readFile(join(directory, (await readdir(directory))[0]), "utf8"));
+    assert.deepEqual(record.options, ["Merge", "Wait for staging"]);
+  } finally { await rm(home, { recursive: true, force: true }); }
 });
 
 test("without the broker the tools stay available and every request fails closed", async () => {
