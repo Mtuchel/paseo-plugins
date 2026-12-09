@@ -406,7 +406,9 @@ test("live-mode predictions and earlier evaluator versions cannot satisfy the sh
 async function harness(t: TestContext, deputy: Partial<DeputySettings> = {}, options: { arbiter?: PermissionArbiter | null; pending?: AgentPermissionRequest[]; verdictSelections?: Record<string, string> } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await mkdtemp(join(tmpdir(), "deputy-"));
-  const log = new DecisionLog(join(directory, "decisions"));
+  let clock = Date.parse("2026-10-07T10:00:00Z");
+  // The log prunes by its clock; on the wall clock the dated fixtures age out and vanish.
+  const log = new DecisionLog(join(directory, "decisions"), () => clock);
   const settings: PluginSettings = {
     template: null, markInProgress: false, showClosed: false, lastProvider: null, launchPreferences: {}, projectMappings: {}, agentLinearAccess: true,
     dispatch: DEFAULT_DISPATCH, writeback: DEFAULT_WRITEBACK, watchdog: DEFAULT_WATCHDOG, steward: DEFAULT_STEWARD, autoApprove: DEFAULT_AUTO_APPROVE, cheapModels: {}, reviewPeers: [], activation: DEFAULT_ACTIVATION, backstop: DEFAULT_BACKSTOP,
@@ -430,7 +432,6 @@ async function harness(t: TestContext, deputy: Partial<DeputySettings> = {}, opt
       }),
     },
   } as unknown as PaseoApi;
-  let clock = Date.parse("2026-10-07T10:00:00Z");
   let evaluations = 0;
   const deps: ConstructorParameters<typeof Deputy>[0] = {
     settings: { read: async () => settings },
