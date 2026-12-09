@@ -443,7 +443,7 @@ test("omp ticket agents get the linear_ticket tools, run through the plugin's se
   const tools: (Tool & { loadMode?: string })[] = [];
   const field = (): object => ({ describe: field, optional: () => ({}) });
   try {
-    extension({ on: () => {}, events: { emit: () => {} }, appendEntry: () => {}, sendMessage: () => {}, registerTool: (tool: Tool) => { tools.push(tool); }, zod: { object: () => ({}), string: field, number: field, enum: field } } as never);
+    extension({ on: () => {}, events: { emit: () => {} }, appendEntry: () => {}, sendMessage: () => {}, registerTool: (tool: Tool) => { tools.push(tool); }, zod: { object: () => ({}), string: field, number: field, enum: field, array: field } } as never);
     const mounted = Object.fromEntries(tools.filter((tool) => tool.name.startsWith("linear_ticket_")).map((tool) => [tool.name, tool]));
     // Read tools are direct, so Plannotator's planning phase (which refuses xd:// calls) lets them through.
     assert.deepEqual(Object.values(mounted).filter((tool) => tool.loadMode === "essential").map((tool) => tool.name).sort(), ["linear_ticket_get_comments", "linear_ticket_get_issue", "linear_ticket_get_ticket", "linear_ticket_search_issues"]);
@@ -455,7 +455,7 @@ test("omp ticket agents get the linear_ticket tools, run through the plugin's se
     // device: a verifier's server mounts every tool it lists, steward_verdict included, as direct.
     process.env.LINEAR_TICKETS_MCP = JSON.stringify({ ...ticketMcpServer(script, "ticket-1", root, undefined, "marker-1"), env: { LINEAR_API_KEY: "k" } });
     const verifier: (Tool & { loadMode?: string })[] = [];
-    extension({ on: () => {}, events: { emit: () => {} }, appendEntry: () => {}, sendMessage: () => {}, registerTool: (tool: Tool) => { verifier.push(tool); }, zod: { object: () => ({}), string: field, number: field, enum: field } } as never);
+    extension({ on: () => {}, events: { emit: () => {} }, appendEntry: () => {}, sendMessage: () => {}, registerTool: (tool: Tool) => { verifier.push(tool); }, zod: { object: () => ({}), string: field, number: field, enum: field, array: field } } as never);
     assert.deepEqual(verifier.filter((tool) => tool.name.startsWith("linear_ticket_")).map((tool) => `${tool.name}:${tool.loadMode}`).sort(), [
       "linear_ticket_get_comments:essential", "linear_ticket_get_issue:essential", "linear_ticket_get_ticket:essential",
       "linear_ticket_search_issues:essential", "linear_ticket_steward_verdict:essential",

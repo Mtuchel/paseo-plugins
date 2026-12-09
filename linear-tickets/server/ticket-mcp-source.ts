@@ -53,6 +53,27 @@ function text(value, name, max) {
   if (!result || result.length > max) throw new Error(name + " must be 1 to " + max + " characters.");
   return result;
 }
+// steward_verdict's ask_owner options, each refusal naming what is wrong with them.
+function optionList(value) {
+  if (typeof value === "string") throw new Error("options must be an array of 1 to 6 strings, one item per option; it arrived as a single string. Send each option as its own array item.");
+  if (!Array.isArray(value)) throw new Error("options must be an array of 1 to 6 strings.");
+  if (!value.length || value.length > 6) throw new Error("options must hold 1 to 6 items; it holds " + value.length + ".");
+  return value.map((option, index) => {
+    const result = typeof option === "string" ? option.trim() : "";
+    if (!result) throw new Error("options[" + index + "] must be a non-empty string.");
+    if (result.length > 300) throw new Error("options[" + index + "] is " + result.length + " characters; each option is at most 300. Put the detail in question or reason.");
+    return result;
+  });
+}
+// A recovery wait ends within five minutes of now (steward.ts RECOVERY_REACTION_MS).
+function waitCheck(reason, instruction, nextCheckAt, now) {
+  if (!reason || !instruction) throw new Error("wait needs reason and instruction (the check that ends the wait).");
+  if (!nextCheckAt) throw new Error("wait needs checkInSeconds: 30 to 300.");
+  const ahead = Date.parse(nextCheckAt) - now;
+  if (!Number.isFinite(ahead)) throw new Error("nextCheckAt is not an ISO timestamp; send checkInSeconds (30 to 300) instead.");
+  if (ahead <= 0) throw new Error("nextCheckAt is " + Math.ceil(-ahead / 1000) + " s in the past (server time " + new Date(now).toISOString() + "); send checkInSeconds (30 to 300) instead.");
+  if (ahead > 5 * 60000) throw new Error("nextCheckAt is " + Math.round(ahead / 1000) + " s ahead, more than 300 (server time " + new Date(now).toISOString() + "); send checkInSeconds (30 to 300) instead.");
+}
 
 async function apiKey() {
   const fromEnv = (process.env.LINEAR_API_KEY || "").trim();
@@ -505,9 +526,10 @@ const tools = [
   {
     name: "set_status",
     description: "Move this agent's Linear ticket, or an issue it created (issue), to another workflow state of its team, by exact state name (see get_ticket/get_issue). Plan review and Plan approved are refused: Paseo opens the plan review and records the owner's plan decision; submit the plan instead. A canceled or duplicate state needs a reason, which is posted on the issue first. \"" + NEEDS_INPUT_STATE + "\" is Paseo's owner-wait state: it is set only with a question to the owner and cleared when the answer arrives, so it cannot be set here.",
-    inputSchema: { type: "object", properties: { status: { type: "string", minLength: 1, maxLength: 200 }, reason: { type: "string", minLength: 1, maxLength: 2000 }, issue: ISSUE_PROPERTY }, required: ["status"], additionalProperties: false },
+    inputSchema: { type: "object", properties: { status: { type: "string", minLength: 1, maxLength: 200, description: "The exact name of the target state." }, state: { type: "string", minLength: 1, maxLength: 200, description: "Same as status, for callers that name it state." }, reason: { type: "string", minLength: 1, maxLength: 2000 }, issue: ISSUE_PROPERTY }, additionalProperties: false },
     async run(input) {
-      const wanted = text(input.status, "status", 200).toLowerCase();
+      if (input.status === undefined && input.state === undefined) throw new Error("set_status needs status: the exact name of the target state (see get_ticket).");
+      const wanted = text(input.status !== undefined ? input.status : input.state, "status", 200).toLowerCase();
       // Moving the ticket there by hand would park it in a wait nothing can end: no comment asks the
       // owner, no record says what it waits for, and no event clears it when the owner answers. The
       // plugin opens that state with the question (README, "Statuses and labels").
@@ -715,18 +737,19 @@ const tools = [
   },
   {
     name: "steward_verdict",
-    description: "For Paseo's verifier only. Recovery diagnosticians inspect supplied facts and repository files using read/glob/grep and allowlisted read-only ticket tools; no shell, eval, writes, nested tools or agent creation. Record one verdict and stop. A recovery diagnostic uses continue (instruction for the existing worker), replace (instruction, only after process absence), wait (reason, instruction naming the check, nextCheckAt within five minutes), or ask_owner (reason, question, options; owner-only decision/access/approval, never work an agent can do). A completion verifier uses close, resume, park or ask_owner. The generation's role constrains accepted verdicts.",
+    description: "For Paseo's verifier only. Recovery diagnosticians inspect supplied facts and repository files using read/glob/grep and allowlisted read-only ticket tools; no shell, eval, writes, nested tools or agent creation. Record one verdict and stop. A recovery diagnostic uses continue (instruction for the existing worker), replace (instruction, only after process absence), wait (reason, instruction naming the check, checkInSeconds 30 to 300), or ask_owner (reason, question, options as an array of 1 to 6 strings; owner-only decision/access/approval, never work an agent can do). A completion verifier uses close, resume, park or ask_owner. The generation's role constrains accepted verdicts.",
     inputSchema: {
       type: "object",
       properties: {
         verdict: { type: "string", enum: VERDICT_KINDS, description: "The action this verifier generation recommends." },
         instruction: { type: "string", minLength: 1, maxLength: 4000, description: "resume/continue/replace: concrete remaining work; wait: the check that ends the wait." },
-        nextCheckAt: { type: "string", maxLength: 40, description: "wait: ISO timestamp within five minutes." },
+        checkInSeconds: { type: "integer", minimum: 30, maximum: 300, description: "wait: seconds from now until the check, 30 to 300. Paseo computes the time, so prefer this over nextCheckAt." },
+        nextCheckAt: { type: "string", maxLength: 40, description: "wait, only without checkInSeconds: ISO timestamp more than now and at most five minutes ahead by the server's clock." },
         blockedBy: { type: "string", pattern: "^[A-Za-z0-9-]{1,40}$", description: "park: the identifier of the ticket this one waits for, for example ENG-42." },
         dueDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "park: the date (YYYY-MM-DD) the wait is due, when it has one." },
-        reason: { type: "string", minLength: 1, maxLength: 2000, description: "park: why the ticket is parked, and what ends the wait." },
+        reason: { type: "string", minLength: 1, maxLength: 2000, description: "park: why the ticket is parked, and what ends the wait; wait: what is being waited for; ask_owner: why only the owner can decide." },
         question: { type: "string", minLength: 1, maxLength: 2000, description: "ask_owner: the one question the owner must answer." },
-        options: { type: "array", minItems: 1, maxItems: 6, items: { type: "string", minLength: 1, maxLength: 300 }, description: "ask_owner: the options the owner can choose, one line each." },
+        options: { type: "array", minItems: 1, maxItems: 6, items: { type: "string", minLength: 1, maxLength: 300 }, description: "ask_owner: the options the owner can choose, one array item per option, each at most 300 characters." },
       },
       required: ["verdict"],
       additionalProperties: false,
@@ -740,10 +763,13 @@ const tools = [
       const dueDate = input.dueDate === undefined ? null : text(input.dueDate, "dueDate", 10);
       const reason = input.reason === undefined ? null : text(input.reason, "reason", 2000);
       const question = input.question === undefined ? null : text(input.question, "question", 2000);
-      const options = input.options === undefined ? null : (Array.isArray(input.options) && input.options.length && input.options.length <= 6 ? input.options.map((option) => text(option, "option", 300)) : (() => { throw new Error("options must be 1 to 6 strings."); })());
-      const nextCheckAt = input.nextCheckAt === undefined ? null : text(input.nextCheckAt, "nextCheckAt", 40);
+      const options = input.options === undefined ? null : optionList(input.options);
+      const now = Date.now();
+      if (input.checkInSeconds !== undefined && input.nextCheckAt !== undefined) throw new Error("Give checkInSeconds or nextCheckAt, not both.");
+      if (input.checkInSeconds !== undefined && (!Number.isInteger(input.checkInSeconds) || input.checkInSeconds < 30 || input.checkInSeconds > 300)) throw new Error("checkInSeconds must be a whole number from 30 to 300.");
+      const nextCheckAt = input.checkInSeconds !== undefined ? new Date(now + input.checkInSeconds * 1000).toISOString() : input.nextCheckAt === undefined ? null : text(input.nextCheckAt, "nextCheckAt", 40);
       if (["continue", "replace"].includes(input.verdict) && !instruction) throw new Error(input.verdict + " needs a concrete instruction.");
-      if (input.verdict === "wait" && (!reason || !instruction || !nextCheckAt || !Number.isFinite(Date.parse(nextCheckAt)) || Date.parse(nextCheckAt) <= Date.now() || Date.parse(nextCheckAt) - Date.now() > 5 * 60000)) throw new Error("wait needs reason, check instruction and nextCheckAt within five minutes.");
+      if (input.verdict === "wait") waitCheck(reason, instruction, nextCheckAt, now);
       if (DIAGNOSTIC && input.verdict === "ask_owner" && !reason) throw new Error("ask_owner needs evidence that bounded automatic diagnosis cannot safely advance.");
       if (input.verdict === "resume" && !instruction) throw new Error("resume needs instruction: what the agent must still do.");
       if (input.verdict === "park" && !reason) throw new Error("park needs reason: why the ticket is parked.");
@@ -751,7 +777,7 @@ const tools = [
       const names = await readdir(VERDICT_DIRECTORY).catch(() => []);
       const recorded = await Promise.all(names.filter((name) => name.endsWith(".json")).map((name) => readFile(join(VERDICT_DIRECTORY, name), "utf8").then((raw) => JSON.parse(raw), () => null).catch(() => null)));
       if (recorded.some((record) => record && record.verifier === verifierArg)) throw new Error("A verdict was already recorded for this verifier; only the first one counts.");
-      await writePrivate(VERDICT_DIRECTORY, randomUUID() + ".json", { issueId, at: new Date().toISOString(), verifier: verifierArg, verdict: input.verdict, instruction, blockedBy, dueDate, reason, question, options, nextCheckAt });
+      await writePrivate(VERDICT_DIRECTORY, randomUUID() + ".json", { issueId, at: new Date(now).toISOString(), verifier: verifierArg, verdict: input.verdict, instruction, blockedBy, dueDate, reason, question, options, nextCheckAt });
       return { recorded: true, verdict: input.verdict, ticket: issueId };
     },
   },

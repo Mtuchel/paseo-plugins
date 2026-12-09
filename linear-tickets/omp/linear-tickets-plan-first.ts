@@ -96,6 +96,7 @@ type Schema = {
   string(): Field;
   number(): Field;
   enum(values: [string, ...string[]]): Field;
+  array(item: Field): Field;
 };
 type ExtensionApi = {
   on(event: "session_start" | "session_switch" | "session_branch" | "session_tree" | "session_compact" | "turn_start", handler: (event: unknown, ctx: Context) => Promise<void> | void): void;
@@ -357,7 +358,7 @@ export function linearWriteRefusal(toolName: string, input: Record<string, unkno
 }
 
 type TicketServer = { command: string; args: string[]; env: Record<string, string> };
-type JsonSchema = { type?: string; enum?: string[]; description?: string; properties?: Record<string, JsonSchema>; required?: string[] };
+type JsonSchema = { type?: string; enum?: string[]; description?: string; items?: JsonSchema; properties?: Record<string, JsonSchema>; required?: string[] };
 type TicketTool = { name: string; description: string; inputSchema: JsonSchema; annotations?: { readOnlyHint?: boolean } };
 const TICKET_TOOL_PREFIX = "linear_ticket_";
 const TICKET_LIST_TIMEOUT_MS = 10_000;
@@ -423,12 +424,16 @@ export function callTicketTool(server: TicketServer, name: string, args: Record<
   });
 }
 
-// The tool's JSON Schema (strings, numbers and string enums at the top level) as omp's schema.
-function toolParameters(z: Schema, schema: JsonSchema): unknown {
+// The tool's JSON Schema (strings, numbers, string enums and arrays of those at the top level) as
+// omp's schema. An array mapped to a string would reach the server as one string.
+export function toolParameters(z: Schema, schema: JsonSchema): unknown {
+  const scalar = (property: JsonSchema): Field => {
+    const [first, ...rest] = property.enum ?? [];
+    return first !== undefined ? z.enum([first, ...rest]) : property.type === "integer" || property.type === "number" ? z.number() : z.string();
+  };
   const shape: Record<string, unknown> = {};
   for (const [name, property] of Object.entries(schema.properties ?? {})) {
-    const [first, ...rest] = property.enum ?? [];
-    let field = first !== undefined ? z.enum([first, ...rest]) : property.type === "integer" || property.type === "number" ? z.number() : z.string();
+    let field = property.type === "array" ? z.array(scalar(property.items ?? {})) : scalar(property);
     if (property.description) field = field.describe(property.description);
     shape[name] = schema.required?.includes(name) ? field : field.optional();
   }
