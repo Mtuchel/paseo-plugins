@@ -1782,7 +1782,9 @@ env -i HOME="$HOME" /bin/bash ~/.paseo/bin/omp-auto-update --gate-check         
 
 It prints `pass|fail|unknown: <why> (omp …, node …, script …)`. node comes from the PATH, else
 `~/.local/share/mise/shims/node` or `/opt/homebrew/bin/node`; the script from
-`~/dev/paseo-plugins` (`PASEO_PLUGINS_DIR` overrides). Tests: `python3 -m unittest
+the linked updater's checkout, or `~/dev/paseo-plugins` for standalone copies.
+`PASEO_PLUGINS_DIR` overrides both. A host can link the updater from a pinned checkout
+without upgrading or reloading the active Paseo plugin. Tests: `python3 -m unittest
 ops/test_omp_auto_update.py` (stub host, no real update). To turn the gate off on a host, point
 `~/.paseo/bin/omp-auto-update` back at the copy saved when it was linked
 (`omp-auto-update.bak-<date>`). Rolling back the change: restore those links first, then revert
