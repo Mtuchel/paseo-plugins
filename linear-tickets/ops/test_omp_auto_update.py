@@ -128,7 +128,7 @@ class Harness:
             f.write(body)
         os.chmod(path, 0o755)
 
-    def run(self, *args):
+    def run(self, *args, script=SCRIPT, override=True):
         env = {
             "HOME": self.home,
             "PATH": os.environ["PATH"],
@@ -139,11 +139,13 @@ class Harness:
             "PASEO_PLUGINS_DIR": os.path.join(self.root, "plugins"),
             "TMPDIR": os.path.join(self.root, "tmp"),
         }
+        if not override:
+            del env["PASEO_PLUGINS_DIR"]
         os.makedirs(env["TMPDIR"], exist_ok=True)
         node = os.path.join(self.bin, "node")
         if os.path.exists(node):
             env["OMP_AUTO_UPDATE_NODE"] = node
-        return subprocess.run(["/bin/bash", SCRIPT, *args], env=env, cwd=self.root,
+        return subprocess.run(["/bin/bash", script, *args], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=120)
 
     def status(self):
@@ -309,6 +311,25 @@ class GateTest(unittest.TestCase):
                                               "scripts", "planning-smoke.mjs"), line)
         self.assertNotIn("omp update", harness.calls())
         self.assertIsNone(harness.status())
+
+    def test_linked_updater_uses_its_own_probe_unless_overridden(self):
+        harness = self.make(role="mac", gate_exits=(0, 0))
+        release = os.path.join(harness.root, "pinned release", "linear-tickets")
+        os.makedirs(os.path.join(release, "ops"))
+        target = shutil.copy(SCRIPT, os.path.join(release, "ops"))
+        os.makedirs(os.path.join(release, "scripts"))
+        probe = os.path.join(release, "scripts", "planning-smoke.mjs")
+        with open(probe, "w") as f:
+            f.write("// pinned release\n")
+        link = os.path.join(harness.home, ".paseo", "omp-auto-update")
+        os.symlink(os.path.relpath(target, os.path.dirname(link)), link)
+        default = harness.run("--gate-check", script=link, override=False)
+        self.assertTrue(default.stdout.startswith("pass:"), default.stderr)
+        self.assertIn("script " + probe, default.stdout)
+        custom = harness.run("--gate-check", script=link)
+        self.assertIn("script " + os.path.join(harness.root, "plugins", "linear-tickets",
+                                              "scripts", "planning-smoke.mjs"), custom.stdout)
+        self.assertNotIn("omp update", harness.calls())
 
     def test_gate_check_reports_fail_and_unknown(self):
         harness = self.make(role="client", gate_exits=(1,))

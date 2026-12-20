@@ -63,7 +63,16 @@ if [ -z "$NODE" ]; then
     if [ -x "$candidate" ]; then NODE=$candidate; break; fi
   done
 fi
-SMOKE=${PASEO_PLUGINS_DIR:-$HOME/dev/paseo-plugins}/linear-tickets/scripts/planning-smoke.mjs
+# A linked updater and its planning probe must come from the same release, even when
+# the running Paseo plugin is pinned to an older checkout.
+plugins=${PASEO_PLUGINS_DIR:-$HOME/dev/paseo-plugins}
+if [[ -z "${PASEO_PLUGINS_DIR:-}" && -L "$0" ]]; then
+  target=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0") || exit 1
+  case "$target" in
+    */linear-tickets/ops/omp-auto-update) plugins=${target%/linear-tickets/ops/omp-auto-update} ;;
+  esac
+fi
+SMOKE=$plugins/linear-tickets/scripts/planning-smoke.mjs
 mkdir -p "$BACKUPS"
 chmod 700 "$DIR" "$BACKUPS"
 cd /tmp || exit 2
