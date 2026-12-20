@@ -269,6 +269,16 @@ class GateTest(unittest.TestCase):
                 self.assertEqual(harness.status()["result"], "updated")
                 self.assertIn("planning gate: before unknown", harness.status()["message"])
 
+    def test_mac_uses_local_node_before_an_unconfigured_mise_shim(self):
+        harness = self.make(role="mac", gate_exits=(0,), node=False)
+        for name, body in ((".local/bin/node", STUBS["node"]),
+                           (".local/share/mise/shims/node", "#!/bin/bash\nexit 1\n")):
+            harness.write_home(name, body)
+            os.chmod(os.path.join(harness.home, name), 0o755)
+        result = harness.run("--gate-check")
+        self.assertTrue(result.stdout.startswith("pass:"), result.stdout)
+        self.assertEqual(harness.node_runs(), 1)
+
     def test_missing_node_is_an_unknown_baseline(self):
         harness = self.make(role="client", gate_exits=(0, 0), node=False)
         result = harness.run()

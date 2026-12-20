@@ -59,7 +59,8 @@ OMP_BIN=$(command -v omp || true)
 # node is not on the fixed PATH on agents-hh (mise); the timer has no login shell.
 NODE=${OMP_AUTO_UPDATE_NODE:-$(command -v node || true)}
 if [ -z "$NODE" ]; then
-  for candidate in "$HOME/.local/share/mise/shims/node" /opt/homebrew/bin/node; do
+  # The Mac's launchd PATH omits ~/.local/bin. Its mise shim has no global Node version.
+  for candidate in "$HOME/.local/bin/node" "$HOME/.local/share/mise/shims/node" /opt/homebrew/bin/node; do
     if [ -x "$candidate" ]; then NODE=$candidate; break; fi
   done
 fi
