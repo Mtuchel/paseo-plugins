@@ -33,7 +33,12 @@ case "$1" in
     fi
     [ -e "$HOME/break-rollback" ] && rm -f "$HOME/.paseo/omp-update/backups"/*/omp
     cat "$HOME/omp-target" >"$HOME/.local/bin/omp"; exit 0 ;;
-  -p) echo ok ;;
+  -p)
+    if [[ "$*" == *" --model deepseek/deepseek-flash "* ]]; then
+      echo "402 Insufficient Balance"; exit 1
+    fi
+    echo ok
+    if [ -e "$HOME/model-failed" ]; then exit 1; fi ;;
   auth-broker) exit 0 ;;
 esac
 exit 0
@@ -171,6 +176,22 @@ class GateTest(unittest.TestCase):
         harness = Harness(**kwargs)
         self.addCleanup(harness.cleanup)
         return harness
+
+    def test_prepaid_provider_exhaustion_does_not_block_flash_smoke(self):
+        harness = self.make(role="server")
+        result = harness.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(harness.status()["result"], "updated")
+        self.assertEqual(harness.calls().count("omp -p "), 2)
+
+    def test_failed_model_command_even_with_ok_rolls_back_before_restart(self):
+        harness = self.make(role="server")
+        harness.write_home("model-failed", "")
+        result = harness.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(harness.binary(), "19.3.0")
+        self.assertNotIn("systemctl --user restart", harness.calls())
+        self.assertIn("model smoke test failed", harness.status()["message"])
 
     # AC-2: a passing baseline and a failing post-update check roll back.
 

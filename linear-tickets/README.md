@@ -1722,7 +1722,7 @@ framing included. [`scripts/planning-smoke.mjs`](scripts/planning-smoke.mjs) che
 this:
 
 - **framing** / **launch**: it starts omp in `rpc-ui` mode as a fresh ticket agent
-  (`LINEAR_TICKETS_PLAN=required`, model `deepseek/deepseek-flash`, no ticket, so nothing touches
+  (`LINEAR_TICKETS_PLAN=required`, model `lithos/deepseek-ai/DeepSeek-V4.1-Flash`, no ticket, so nothing touches
   Linear) in a temporary git repository, sends one prompt and reads the session file: the
   plan-first launch marker must be there (else `launch`: omp did not start, did not answer within
   3 minutes, or did not enter planning) and Plannotator's framing must come before the first reply

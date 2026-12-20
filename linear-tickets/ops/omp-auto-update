@@ -110,12 +110,18 @@ accounts() {
 print(sum(1 for r in json.load(sys.stdin)["reports"] if r["provider"] in ("anthropic", "openai-codex")))'
 }
 
-# One short prompt on the pay-per-use DeepSeek key, so no subscription quota is spent.
+# Use the same Flash route as ticket agents, not the direct provider's prepaid key.
 smoke() {
   local out
-  out=$(omp -p --no-session --max-time=180 --model deepseek/deepseek-flash "Reply with exactly: ok" 2>&1 | tail -n 5)
-  if printf '%s\n' "$out" | grep -qx 'ok'; then return 0; fi
-  log "smoke test output: $(printf '%s' "$out" | tr '\n' ' ')"
+  if out=$(omp -p --no-session --max-time=180 --model lithos/deepseek-ai/DeepSeek-V4.1-Flash \
+      "Reply with exactly: ok" 2>&1 | tail -n 5) && printf '%s\n' "$out" | grep -qx 'ok'; then
+    return 0
+  fi
+  if [[ "$out" == *insufficient_balance_error* || "$out" == *"402 Insufficient Balance"* ]]; then
+    log "model smoke: insufficient provider balance"
+  else
+    log "model smoke: command failed or did not return ok"
+  fi
   return 1
 }
 

@@ -29,7 +29,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // DeepSeek model policy: Flash only, never any DeepSeek Pro.
-export const SMOKE_MODEL = "deepseek/deepseek-flash";
+export const SMOKE_MODEL = "lithos/deepseek-ai/DeepSeek-V4.1-Flash";
 export const SMOKE_PROMPT = "Reply OK. Do not use tools.";
 export const AGENT_END_TIMEOUT_MS = 180_000;
 // A failed result is retried for the same fingerprint at most this often.
