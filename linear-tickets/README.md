@@ -1607,9 +1607,12 @@ Plans stay parked across plugin and host restarts, and until your decision has b
 decision is retried every few seconds for about a minute, then once a minute until it goes
 through; it is never dropped, and the host does not serve that plan again meanwhile, even after a
 restart (it reads the journal on every sweep). The host needs
-Bun (`~/.bun/bin/bun`, Homebrew or `LINEAR_TICKETS_BUN`) and the Plannotator omp plugin
+Bun (`LINEAR_TICKETS_BUN`, `~/.bun/bin/bun`, a `bun` on the daemon's `PATH` — a mise or asdf shim
+works — or Homebrew) and the Plannotator omp plugin
 (`~/.omp/plugins/node_modules/@plannotator/pi-extension`, or `LINEAR_TICKETS_PLANNOTATOR_PACKAGE`);
-without them plans are not parked and their agents wait for you as before.
+without them plans are not parked and their agents wait for you as before. The plugin logs which
+one is missing and where it looked once, and starts the host by itself as soon as it appears, so
+no reload is needed.
 
 The host outlives plugin reloads (a deploy runs `tools/plugin-rollout.mjs`): the next plugin run adopts
 it through its heartbeat (`plannotator/host.json`), so a review you have open keeps its server and
