@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -158,4 +158,31 @@ test("the hook check flags an extension returning systemPrompt, passes a silent 
   assert.deepEqual(report.notChecked.map((entry) => entry.path), [broken, throwing, join(directory, "gone.mjs")]);
   assert.match(report.notChecked[0].reason, /import failed: needs Bun/);
   assert.match(report.notChecked[1].reason, /1 before_agent_start handler\(s\) failed under the stub: needs a real session/);
+});
+
+test("the hook check gives extensions a copy of the routing rules, and nothing else of the real home", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "planning-smoke-home-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const home = join(directory, "home");
+  const rules = ".local/share/omp-ops/learn/routes.json";
+  mkdirSync(join(home, ".local/share/omp-ops/learn"), { recursive: true });
+  writeFileSync(join(home, rules), "{}");
+  writeFileSync(join(home, "private.txt"), "private");
+  const extension = join(directory, "reads-rules.mjs");
+  writeFileSync(extension, `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+  import { homedir } from "node:os";
+  import { join } from "node:path";
+  export default function (pi) {
+    pi.on("before_agent_start", () => {
+      const rules = join(homedir(), ${JSON.stringify(rules)});
+      JSON.parse(readFileSync(rules, "utf8"));
+      if (existsSync(join(homedir(), "private.txt"))) throw new Error("sees the real home");
+      writeFileSync(rules, "changed");
+    });
+  }`);
+  assert.deepEqual((await checkHooks([extension], { home })).checked, [extension]);
+  assert.equal(readFileSync(join(home, rules), "utf8"), "{}");
+  // A host without the rules: the extension is reported, the check itself does not fail.
+  const [missing] = (await checkHooks([extension], { home: join(directory, "empty") })).notChecked;
+  assert.match(missing.reason, /failed under the stub: ENOENT/);
 });

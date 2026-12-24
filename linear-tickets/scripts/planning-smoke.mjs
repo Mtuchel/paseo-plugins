@@ -22,7 +22,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, realpathSync, rmSync } from "node:fs";
-import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -42,6 +42,9 @@ const HANDLER_TIMEOUT_MS = 5_000;
 const PROBE_LINE = "PLANNING_SMOKE_PROBE ";
 const MODULE_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 const TYPESCRIPT = new Set([".ts", ".mts", ".cts"]);
+// Home-relative files an extension's handlers cannot run without, copied into the probe's private
+// HOME when the host has them: agent-learn.ts reads its routing rules on every prompt.
+const PROBE_HOME_FILES = [".local/share/omp-ops/learn/routes.json"];
 // The model a probe's ctx reports: not DeepSeek, so model-policy hooks take their normal path.
 const PROBE_MODEL = { provider: "anthropic", id: "claude-opus-5-5" };
 
@@ -289,7 +292,7 @@ function tsxLoader() {
 // stub `pi` that records `on(event, handler)`; session_start handlers run first (as in omp), then
 // every before_agent_start handler is called with a stub event and ctx. An extension that cannot
 // be loaded or invoked under the stub is reported as not checked, not as a failure.
-export async function checkHooks(modules, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+export async function checkHooks(modules, { timeoutMs = PROBE_TIMEOUT_MS, home = homedir() } = {}) {
   const loader = tsxLoader();
   const script = fileURLToPath(import.meta.url);
   const report = { checked: [], flagged: [], notChecked: [] };
@@ -298,7 +301,13 @@ export async function checkHooks(modules, { timeoutMs = PROBE_TIMEOUT_MS } = {})
   cleanups.add(cleanup);
   try {
     // A private HOME and PASEO_HOME: extensions that report to local apps or write state find
-    // nothing of the real ones. No LINEAR_TICKETS_PLAN, so plan-first does not ask Plannotator.
+    // nothing of the real ones, except copies of PROBE_HOME_FILES. No LINEAR_TICKETS_PLAN, so
+    // plan-first does not ask Plannotator.
+    for (const file of PROBE_HOME_FILES) {
+      const copy = join(sandbox, file);
+      await mkdir(dirname(copy), { recursive: true });
+      await copyFile(join(home, file), copy).catch((error) => { if (error.code !== "ENOENT") throw error; });
+    }
     const env = { PATH: process.env.PATH ?? "", HOME: sandbox, PASEO_HOME: join(sandbox, ".paseo"), XDG_RUNTIME_DIR: sandbox, PASEO_AGENT_ID: "planning-smoke-hook-check" };
     for (const key of ["TMPDIR", "LANG", "ELECTRON_RUN_AS_NODE"]) if (process.env[key]) env[key] = process.env[key];
     for (const path of modules) {
@@ -424,7 +433,7 @@ export async function main(argv = process.argv.slice(2)) {
   const current = await fingerprint(paths, version, inputs);
   if (ifChanged && !shouldRun(await readStored(paths.result), current)) return 0;
 
-  const hooks = await checkHooks(inputs.modules);
+  const hooks = await checkHooks(inputs.modules, { home: paths.home });
   const smoke = omp ? await runSmoke(omp, { home: paths.home }) : { failure: { check: "launch", detail: "omp not found" }, seconds: 0 };
   const failures = [
     ...(smoke.failure ? [smoke.failure] : []),
