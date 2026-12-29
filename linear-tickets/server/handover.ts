@@ -47,7 +47,7 @@ export type HandoverRecord = {
   plan?: string | null;
   // Where the pull request review stands, e.g. "changes requested by @alice".
   review?: string | null;
-  // The model the agent last ran with, e.g. "anthropic/claude-opus-5-5 · thinking medium".
+  // The model the agent last ran with, e.g. "anthropic/claude-opus-5-6 · thinking medium".
   model?: string | null;
   // The open waiting period, while the agent waits for the owner (belongs to the ticket, not the agent).
   waiting?: WaitingPeriod | null;

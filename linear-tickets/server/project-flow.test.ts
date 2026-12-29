@@ -35,7 +35,7 @@ const paseoWith = (agents: () => Agent[], archived: string[] = []) => ({ agents:
 } }) as unknown as PaseoApi;
 const settings: PluginSettings = {
   template: null, markInProgress: false, showClosed: false, lastProvider: "omp",
-  launchPreferences: { omp: { model: "anthropic/claude-opus-5-5", modeId: "full" } }, projectMappings: {}, agentLinearAccess: false,
+  launchPreferences: { omp: { model: "anthropic/claude-opus-5-6", modeId: "full" } }, projectMappings: {}, agentLinearAccess: false,
   dispatch: { ...DEFAULT_DISPATCH, enabled: true, teamKeys: ["TUC"], maxRunning: 2 }, writeback: DEFAULT_WRITEBACK,
   watchdog: DEFAULT_WATCHDOG, steward: DEFAULT_STEWARD, autoApprove: DEFAULT_AUTO_APPROVE, cheapModels: {}, reviewPeers: [],
   activation: DEFAULT_ACTIVATION, backstop: DEFAULT_BACKSTOP, deputy: DEFAULT_DEPUTY, worktreeShards: DEFAULT_WORKTREE_SHARDS,
@@ -649,9 +649,9 @@ test("a planner restart refused because Linear's budget is paused is retried wit
 test("a planner limit restart refused while a repair holds the ticket keeps its pending recovery and its claim", async (t) => {
   const r = await room(t, [issue(1, { delegateId: APP, statusType: "started", status: "In Progress" })]);
   const pending = {
-    identity: "planner-run-1", error: "usage limit retry-after: 60 model=anthropic/claude-opus-5-5", model: "anthropic/claude-opus-5-5",
+    identity: "planner-run-1", error: "usage limit retry-after: 60 model=anthropic/claude-opus-5-6", model: "anthropic/claude-opus-5-6",
     failedAt: "2026-01-01T22:50:00Z", resumeAt: "2026-01-01T23:10:00.000Z", fallbackAt: "2026-01-01T23:00:00Z", jitterMs: 60_000,
-    basis: "retry-after" as const, selector: "anthropic/claude-opus-5-5",
+    basis: "retry-after" as const, selector: "anthropic/claude-opus-5-6",
   };
   await r.seed({ planned: [], planner: runRecord({ startedAt: "2026-01-01T23:00:00Z", restarts: 1, recovery: { attempt: 1, claims: ["2026-01-01T22:00:00Z"], pending } }) });
   r.fail.busy = 1;
@@ -673,7 +673,7 @@ test("a planner limit restart refused while a repair holds the ticket keeps its 
 test("a planner startup usage limit waits through the reset window without ordinary retries", async (t) => {
   const r = await room(t, [issue(1)]);
   const paseo = paseoWith(() => []);
-  r.fail.startError = "usage limit retry-after: 18000 model=anthropic/claude-opus-5-5";
+  r.fail.startError = "usage limit retry-after: 18000 model=anthropic/claude-opus-5-6";
   await r.flow.planNow("erp", settings, paseo).catch(() => {});
   const runId = (await r.store.all()).erp.planner!.id;
   for (let poll = 0; poll < 12; poll++) {
@@ -1104,9 +1104,9 @@ test("a large project's brief stays within the prompt limit and lists every NEW 
 });
 
 
-async function limitedRoom(t: TestContext, error = "usage limit model=anthropic/claude-opus-5-5", delay = 5 * HOUR) {
+async function limitedRoom(t: TestContext, error = "usage limit model=anthropic/claude-opus-5-6", delay = 5 * HOUR) {
   const r = await room(t, [issue(1)]);
-  const agents: Agent[] = [{ id: "failed", status: "error", lastError: error, model: "anthropic/claude-opus-5-5", createdAt: "2026-01-01T23:00:00Z",
+  const agents: Agent[] = [{ id: "failed", status: "error", lastError: error, model: "anthropic/claude-opus-5-6", createdAt: "2026-01-01T23:00:00Z",
     labels: { "linear.plannerRun": "run-1", "linear.projectId": "erp" } }];
   const paseo = paseoWith(() => agents);
   r.usage.reports = [{ provider: "anthropic", fetchedAt: r.now(), limits: [{ amount: { usedFraction: 1 }, window: { resetsAt: r.now() + delay } }] }];
@@ -1142,7 +1142,7 @@ test("new account or configured fallback capacity advances a persisted planner w
   for (const fallback of [false, true]) {
     const r = await limitedRoom(t);
     const provider = fallback ? "openai-codex" : "anthropic";
-    if (fallback) r.usage.chains = { "anthropic/claude-opus-5-5": ["openai-codex/gpt-6"] };
+    if (fallback) r.usage.chains = { "anthropic/claude-opus-5-6": ["openai-codex/gpt-6"] };
     r.advance(HOUR);
     r.usage.reports!.push({ provider, fetchedAt: r.now(), limits: [{ amount: { usedFraction: 0 } }] });
     await r.flow.tick(r.paseo, settings);
@@ -1345,7 +1345,7 @@ test("corrupt planner recovery metadata fails closed without resetting its budge
 test("a provider limit during replacement startup spends one claim, preserves generic count, and reports the next wait", async (t) => {
   const r = await limitedRoom(t);
   r.usage.reports![0].limits = [{ amount: { usedFraction: 0 } }];
-  r.fail.startError = "429 usage limit retry-after: 3600 model=anthropic/claude-opus-5-5";
+  r.fail.startError = "429 usage limit retry-after: 3600 model=anthropic/claude-opus-5-6";
   r.advance(2 * MINUTE);
   await r.flow.tick(r.paseo, settings);
   const failed = (await r.store.all()).erp.planner!;
@@ -1405,7 +1405,7 @@ test("an unconfirmed usage-limited ordinary restart retains grace despite a pred
   const r = await room(t, [issue(1)]);
   const paseo = paseoWith(() => [{ id: "predecessor", status: "closed", labels: { "linear.plannerRun": "run-1" } }]);
   await r.seed({ planned: [], planner: runRecord({ agentId: "predecessor" }) });
-  r.fail.startError = "Agent creation could not be confirmed (429 usage limit model=anthropic/claude-opus-5-5).";
+  r.fail.startError = "Agent creation could not be confirmed (429 usage limit model=anthropic/claude-opus-5-6).";
   await r.flow.tick(paseo, settings);
   assert.equal(r.starts.length, 1);
   r.fail.startError = undefined;

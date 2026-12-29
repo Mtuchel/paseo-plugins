@@ -12,7 +12,7 @@ import { AcceptanceTestsStore, acceptanceTestsDirectory } from "./acceptance-tes
 // implementing ticket agent whose cheap plan names acceptance tests.
 const root = mkdtempSync(join(tmpdir(), "paseo-acceptance-guard-"));
 for (const name of Object.keys(process.env)) if (name.startsWith("LINEAR_TICKETS_")) delete process.env[name];
-Object.assign(process.env, { PASEO_AGENT_ID: "ticket-agent-1", PASEO_HOME: root, PI_CODING_AGENT_DIR: root, LINEAR_TICKETS_ISSUE: "TUC-7", [STRONG_MODEL_ENV]: "omp/anthropic/claude-opus-5-5" });
+Object.assign(process.env, { PASEO_AGENT_ID: "ticket-agent-1", PASEO_HOME: root, PI_CODING_AGENT_DIR: root, LINEAR_TICKETS_ISSUE: "TUC-7", [STRONG_MODEL_ENV]: "omp/anthropic/claude-opus-5-6" });
 const priorPath = process.env.PATH;
 process.env.PATH = `${root}:${priorPath ?? ""}`;
 const configPath = join(root, "fallback-config.json");
@@ -54,10 +54,10 @@ extension({
   getThinkingLevel: () => thinking,
 } as never);
 
-const OPUS = { provider: "anthropic", id: "claude-opus-5-5" };
+const OPUS = { provider: "anthropic", id: "claude-opus-5-6" };
 const FLASH = { provider: "lithos", id: "deepseek-ai/DeepSeek-V4.1-Flash" };
 const SOL = { provider: "openai-codex", id: "gpt-6.1-sol" };
-const CHAIN = { value: { "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.1-sol:high", "lithos/deepseek-ai/DeepSeek-V4.1-Flash:max", "openai-codex/arbitrary:high"] } };
+const CHAIN = { value: { "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.1-sol:high", "lithos/deepseek-ai/DeepSeek-V4.1-Flash:max", "openai-codex/arbitrary:high"] } };
 const store = new AcceptanceTestsStore(acceptanceTestsDirectory(root));
 
 async function write(path: string, model: typeof OPUS, kind?: string, level = "max") {
@@ -87,7 +87,7 @@ test("the live hook allows only the configured approved strong fallback at high 
 
 test("invalid, unreadable or revoked fallback configuration does not authorize a substitute", async () => {
   await store.save("ticket-agent-1", { identifier: "TUC-7", paths: ["server/foo.test.ts"] });
-  for (const raw of ["broken", "null", '{"value":null}', '{"value":{"anthropic/claude-opus-5-5":[7]}}', '{"value":{}}']) {
+  for (const raw of ["broken", "null", '{"value":null}', '{"value":{"anthropic/claude-opus-5-6":[7]}}', '{"value":{}}']) {
     writeFileSync(configPath, raw);
     assert.match(await write("server/foo.test.ts", SOL, "sub", "high") ?? "", /acceptance tests/);
   }

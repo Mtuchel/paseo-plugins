@@ -15,7 +15,7 @@ import { Writeback } from "./writeback";
 
 const T0 = Date.parse("2026-10-07T10:00:00Z");
 const MINUTE = 60_000;
-const MODEL = "anthropic/claude-opus-5-5";
+const MODEL = "anthropic/claude-opus-5-6";
 const ERROR = `429 {"type":"error","error":{"type":"rate_limit_error"}} retry-after-ms=274053000 (stopReason=error, model=${MODEL})`;
 const iso = (at: number) => new Date(at).toISOString();
 const report = (provider: string, now: number, used = 0, reset = now + 60 * MINUTE): UsageReport => ({ provider, fetchedAt: now, limits: [{ scope: {}, amount: { usedFraction: used }, window: { resetsAt: reset } }] });
@@ -88,7 +88,7 @@ test("limit errors parse real provider hints and reject unrelated errors and inv
 });
 
 test("model candidates preserve exact and prefix fallback chains but ignore roles", () => {
-  assert.deepEqual(candidates({ default: ["google/gemini"], "anthropic/claude-opus-5-5": ["openai-codex/gpt-6:high"], "anthropic/*": ["anthropic/claude-fable-5", "google/*"] }, "omp/anthropic/claude-opus-5-5 · thinking high"), [MODEL, "openai-codex/gpt-6", "anthropic/claude-fable-5", "google/claude-opus-5-5"]);
+  assert.deepEqual(candidates({ default: ["google/gemini"], "anthropic/claude-opus-5-6": ["openai-codex/gpt-6:high"], "anthropic/*": ["anthropic/claude-fable-5", "google/*"] }, "omp/anthropic/claude-opus-5-6 · thinking high"), [MODEL, "openai-codex/gpt-6", "anthropic/claude-fable-5", "google/claude-opus-5-6"]);
 });
 
 test("freshness, measurability, shared windows and all exhausted resets govern availability", () => {
@@ -189,7 +189,7 @@ test("reset schedule survives reload, postpones on renewed exhaustion and starts
 });
 
 test("unreadable broker uses retry-after or 30 minutes and every basis respects last claim spacing", async () => {
-  for (const error of [ERROR, "usage limit model=anthropic/claude-opus-5-5"]) {
+  for (const error of [ERROR, "usage limit model=anthropic/claude-opus-5-6"]) {
     const h = await harness();
     try {
       h.state.reports = null;

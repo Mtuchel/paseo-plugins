@@ -12,9 +12,9 @@ import { AcceptanceTestsStore, acceptanceTestsDirectory } from "./acceptance-tes
 // model). `server/acceptance-guard.test.ts` runs the extension's hook end to end; this file holds
 // the rules themselves and the store's own behavior.
 
-const OPUS = { provider: "anthropic", id: "claude-opus-5-5" };
+const OPUS = { provider: "anthropic", id: "claude-opus-5-6" };
 const FLASH = { provider: "lithos", id: "deepseek-ai/DeepSeek-V4.1-Flash" };
-const SPEC = "omp/anthropic/claude-opus-5-5";
+const SPEC = "omp/anthropic/claude-opus-5-6";
 const TESTS: AcceptanceTests = { identifier: "TUC-7", paths: ["server/report.test.ts", "client/report.test.tsx"] };
 
 // The store's file as the omp extension reads it: the raw JSON, narrowed before use.
@@ -73,7 +73,7 @@ test("the guard matches a relative and an absolute path either way, and lifts fo
 test("isStrongModel needs the launch's own model, and a launch that recorded none is allowed", () => {
   assert.equal(STRONG_MODEL_ENV, "LINEAR_TICKETS_STRONG_MODEL");
   assert.equal(isStrongModel(OPUS, SPEC), true);
-  assert.equal(isStrongModel(OPUS, "anthropic/claude-opus-5-5"), true, "the spec may arrive without omp's provider prefix");
+  assert.equal(isStrongModel(OPUS, "anthropic/claude-opus-5-6"), true, "the spec may arrive without omp's provider prefix");
   assert.equal(isStrongModel(OPUS, ` ${SPEC} `), true, "the environment is trimmed");
   assert.equal(isStrongModel(FLASH, SPEC), false);
   assert.equal(isStrongModel(OPUS, ""), false);
@@ -89,7 +89,7 @@ test("isStrongModel needs the launch's own model, and a launch that recorded non
 
 test("only the configured owner-approved Sol/high substitute gains strong test-writing authority", () => {
   const sol = { provider: "openai-codex", id: "gpt-6.1-sol" };
-  const chains = { "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.1-sol:high", "lithos/deepseek-ai/DeepSeek-V4.1-Flash:max", "openai-codex/arbitrary:high"] };
+  const chains = { "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.1-sol:high", "lithos/deepseek-ai/DeepSeek-V4.1-Flash:max", "openai-codex/arbitrary:high"] };
   const input = { path: "server/report.test.ts" };
   const blocked = (model: typeof OPUS, thinking: string | undefined, configured = chains) =>
     blockedTestWrite(TESTS, "write", input, model, SPEC, { chains: configured, thinking });
@@ -101,7 +101,7 @@ test("only the configured owner-approved Sol/high substitute gains strong test-w
   assert.equal(blocked({ provider: "openai-codex", id: "arbitrary" }, "high"), input.path);
   assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: null, thinking: "high" }), input.path);
   assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: {}, thinking: "high" }), input.path);
-  assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: { "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.1-sol"] }, thinking: "high" }), input.path, "an unpinned fallback is not the approved high capability");
+  assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: { "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.1-sol"] }, thinking: "high" }), input.path, "an unpinned fallback is not the approved high capability");
   assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: { "anthropic/claude-fable-5": ["openai-codex/gpt-6.1-sol:high"] }, thinking: "high" }), input.path, "another model's chain grants nothing");
   assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: { slow: ["openai-codex/gpt-6.1-sol:high"] }, thinking: "high" }), input.path, "role names are not configured model selectors");
   assert.equal(blockedTestWrite(TESTS, "write", input, sol, SPEC, { chains: { "omp/anthropic/*": ["omp/openai-codex/gpt-6.1-sol:high"] }, thinking: "high" }), null, "existing provider-prefix and wildcard selector conventions are shared");

@@ -337,17 +337,17 @@ test("a model switch between turns is announced in the panel and recorded in the
   };
   const writeback = new Writeback(linear, { read: async () => allOn }, bridge as never, 0);
   // Plannotator restores its pre-planning model inside the provider; the runtime report wins.
-  let runtime = "anthropic/claude-opus-5-5";
-  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { labels: { "linear.issueId": "issue-1", "linear.identifier": "ENG-1" }, model: "anthropic/claude-opus-5-5", runtimeInfo: { model: runtime, thinkingOptionId: "medium" } } }) }) } } as unknown as PaseoApi;
+  let runtime = "anthropic/claude-opus-5-6";
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { labels: { "linear.issueId": "issue-1", "linear.identifier": "ENG-1" }, model: "anthropic/claude-opus-5-6", runtimeInfo: { model: runtime, thinkingOptionId: "medium" } } }) }) } } as unknown as PaseoApi;
   await writeback.turnStarted({ agent: root, turnId: "a" }, paseo);
   runtime = "deepseek/deepseek-v4-flash";
   await writeback.turnStarted({ agent: root, turnId: "b" }, paseo);
   assert.deepEqual(panel, [
-    "thought: Working… (anthropic/claude-opus-5-5 · thinking medium)",
-    "thought: Model changed: anthropic/claude-opus-5-5 · thinking medium → deepseek/deepseek-v4-flash · thinking medium",
+    "thought: Working… (anthropic/claude-opus-5-6 · thinking medium)",
+    "thought: Model changed: anthropic/claude-opus-5-6 · thinking medium → deepseek/deepseek-v4-flash · thinking medium",
     "thought: Working… (deepseek/deepseek-v4-flash · thinking medium)",
   ]);
-  assert.deepEqual(records, [{ model: "anthropic/claude-opus-5-5 · thinking medium" }, { model: "deepseek/deepseek-v4-flash · thinking medium" }]);
+  assert.deepEqual(records, [{ model: "anthropic/claude-opus-5-6 · thinking medium" }, { model: "deepseek/deepseek-v4-flash · thinking medium" }]);
 });
 
 test("a question moves the ticket to Needs input, labels it and mentions the owner in one comment per waiting period", async () => {
