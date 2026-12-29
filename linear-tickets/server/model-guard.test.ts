@@ -7,20 +7,20 @@ import { decidedTier, launchTier, readRecord, tierModel, writeTierLabel, type Ti
 import { RateLimitedError } from "./rate-budget";
 import type { Tier } from "../shared/plan-model";
 
-const settings = { launchPreferences: { omp: { model: "omp/anthropic/claude-opus-5-5", modeId: "full", thinkingOptionId: "medium" } }, cheapModels: {} };
+const settings = { launchPreferences: { omp: { model: "omp/anthropic/claude-opus-5-6", modeId: "full", thinkingOptionId: "medium" } }, cheapModels: {} };
 const ticketAgent = (runtime: string, thinking = "medium", labels: Record<string, string> = { "linear.issueId": "i1" }) =>
-  ({ id: "a1", provider: "omp", model: "anthropic/claude-opus-5-5", thinkingOptionId: "medium", runtimeInfo: { provider: "omp", sessionId: "s", model: runtime, thinkingOptionId: thinking }, labels, archivedAt: null }) as never;
+  ({ id: "a1", provider: "omp", model: "anthropic/claude-opus-5-6", thinkingOptionId: "medium", runtimeInfo: { provider: "omp", sessionId: "s", model: runtime, thinkingOptionId: thinking }, labels, archivedAt: null }) as never;
 // omp's fallback chains (retry.fallbackChains): the Claude account inside its usage reserve runs on
 // GPT-6.1 Sol. `noFallbacks`: readable, nothing configured. The tests pass `async () => null` where
 // the chains cannot be read.
-const fallbackChains: Record<string, string[]> = { "anthropic/claude-opus-5-5": ["openai-codex/gpt-6.1-sol:high"], "anthropic/claude-fable-5": ["anthropic/claude-opus-5:high"] };
+const fallbackChains: Record<string, string[]> = { "anthropic/claude-opus-5-6": ["openai-codex/gpt-6.1-sol:high"], "anthropic/claude-fable-5": ["anthropic/claude-opus-5:high"] };
 const noFallbacks: Record<string, string[]> = {};
 const noTier = async () => null;
 
 test("a ticket agent drifting from the launch model is detected; others are left alone", () => {
-  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-5"), settings), null);
-  assert.deepEqual(drift(ticketAgent("deepseek/deepseek-v4-flash"), settings), { agentId: "a1", from: "deepseek/deepseek-v4-flash · thinking medium", to: "anthropic/claude-opus-5-5 · thinking medium", model: "anthropic/claude-opus-5-5", thinking: null, tier: null });
-  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-5", "high"), settings)?.thinking, "medium");
+  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-6"), settings), null);
+  assert.deepEqual(drift(ticketAgent("deepseek/deepseek-v4-flash"), settings), { agentId: "a1", from: "deepseek/deepseek-v4-flash · thinking medium", to: "anthropic/claude-opus-5-6 · thinking medium", model: "anthropic/claude-opus-5-6", thinking: null, tier: null });
+  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-6", "high"), settings)?.thinking, "medium");
   assert.equal(drift(ticketAgent("deepseek/deepseek-v4-flash", "medium", {}), settings), null, "not a ticket agent");
   assert.equal(drift(ticketAgent("deepseek/deepseek-v4-flash", "medium", { "linear.issueId": "i1", "paseo.parent-agent-id": "p" }), settings), null, "subagents follow their parent");
   assert.equal(drift(ticketAgent("deepseek/deepseek-v4-flash"), { launchPreferences: {}, cheapModels: {} }), null, "no launch model chosen");
@@ -41,8 +41,8 @@ test("the guard restores the model once and announces it in the ticket's panel",
   // attach() started a sweep of its own; let it settle so a second restore would show.
   await setImmediate();
   assert.deepEqual(calls, [
-    "model a1 anthropic/claude-opus-5-5",
-    "announce deepseek/deepseek-v4-flash · thinking medium -> anthropic/claude-opus-5-5 · thinking medium",
+    "model a1 anthropic/claude-opus-5-6",
+    "announce deepseek/deepseek-v4-flash · thinking medium -> anthropic/claude-opus-5-6 · thinking medium",
   ]);
 });
 
@@ -67,12 +67,12 @@ test("a drift that is not one of the intended model's fallbacks is still restore
     setThinking: async (id, level) => { calls.push(`thinking ${id} ${level}`); },
   }), async (change) => { calls.push(`announce ${change.from} -> ${change.to}`); }, noTier, async () => fallbackChains);
   // Plannotator restored the model it saved before planning; DeepSeek flash is nobody's fallback for Opus.
-  assert.deepEqual(await guard.check(ticketAgent("deepseek/deepseek-v4-flash")), { agentId: "a1", from: "deepseek/deepseek-v4-flash · thinking medium", to: "anthropic/claude-opus-5-5 · thinking medium", model: "anthropic/claude-opus-5-5", thinking: null, tier: null });
-  assert.deepEqual(calls, ["model a1 anthropic/claude-opus-5-5", "announce deepseek/deepseek-v4-flash · thinking medium -> anthropic/claude-opus-5-5 · thinking medium"]);
-  assert.match(String(errors.mock.calls[0]?.arguments[0]), /agent a1: restored anthropic\/claude-opus-5-5 · thinking medium \(was deepseek\/deepseek-v4-flash/);
-  // Opus-5 is a fallback of Fable-5, not of the intended Opus-5-5.
+  assert.deepEqual(await guard.check(ticketAgent("deepseek/deepseek-v4-flash")), { agentId: "a1", from: "deepseek/deepseek-v4-flash · thinking medium", to: "anthropic/claude-opus-5-6 · thinking medium", model: "anthropic/claude-opus-5-6", thinking: null, tier: null });
+  assert.deepEqual(calls, ["model a1 anthropic/claude-opus-5-6", "announce deepseek/deepseek-v4-flash · thinking medium -> anthropic/claude-opus-5-6 · thinking medium"]);
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /agent a1: restored anthropic\/claude-opus-5-6 · thinking medium \(was deepseek\/deepseek-v4-flash/);
+  // Opus-5 is a fallback of Fable-5, not of the intended Opus-5-6.
   const other = new ModelGuard({ read: async () => settings as never }, async () => ({ setModel: async () => {}, setThinking: async () => {} }), async () => {}, noTier, async () => fallbackChains);
-  assert.equal((await other.check(ticketAgent("anthropic/claude-opus-5")))?.model, "anthropic/claude-opus-5-5");
+  assert.equal((await other.check(ticketAgent("anthropic/claude-opus-5")))?.model, "anthropic/claude-opus-5-6");
 });
 
 test("when the chains cannot be read, a switched model is left alone, the reason logged once", async (t) => {
@@ -87,7 +87,7 @@ test("when the chains cannot be read, a switched model is left alone, the reason
   assert.equal(await guard.check(ticketAgent("openai-codex/gpt-6.1-sol", "high")), null);
   assert.deepEqual(calls, []);
   assert.equal(errors.mock.calls.length, 1);
-  assert.match(String(errors.mock.calls[0]?.arguments[0]), /agent a1: omp's fallback chains cannot be read; keeping openai-codex\/gpt-6.1-sol instead of restoring anthropic\/claude-opus-5-5/);
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /agent a1: omp's fallback chains cannot be read; keeping openai-codex\/gpt-6.1-sol instead of restoring anthropic\/claude-opus-5-6/);
 });
 
 test("a thinking level that drifted is restored whether or not the chains can be read", async (t) => {
@@ -98,17 +98,17 @@ test("a thinking level that drifted is restored whether or not the chains can be
     setThinking: async (id, level) => { calls.push(`thinking ${id} ${level}`); },
   }), async (change) => { calls.push(`announce ${change.to}`); }, noTier, async () => null);
   // No model switch: omp's fallback always moves the model with it.
-  assert.equal((await guard.check(ticketAgent("anthropic/claude-opus-5-5", "high")))?.thinking, "medium");
-  assert.deepEqual(calls, ["thinking a1 medium", "announce anthropic/claude-opus-5-5 · thinking medium"]);
+  assert.equal((await guard.check(ticketAgent("anthropic/claude-opus-5-6", "high")))?.thinking, "medium");
+  assert.deepEqual(calls, ["thinking a1 medium", "announce anthropic/claude-opus-5-6 · thinking medium"]);
 });
 
 const tiered = { ...settings, cheapModels: { omp: { model: "omp/deepseek/deepseek-flash", thinkingOptionId: "max" } } };
 
 test("an agent on the cheap tier runs the provider's model for it; without one, or on the strong tier, the launch model", () => {
-  assert.deepEqual(drift(ticketAgent("anthropic/claude-opus-5-5"), tiered, "cheap"), { agentId: "a1", from: "anthropic/claude-opus-5-5 · thinking medium", to: "deepseek/deepseek-flash · thinking max", model: "deepseek/deepseek-flash", thinking: "max", tier: "cheap" });
+  assert.deepEqual(drift(ticketAgent("anthropic/claude-opus-5-6"), tiered, "cheap"), { agentId: "a1", from: "anthropic/claude-opus-5-6 · thinking medium", to: "deepseek/deepseek-flash · thinking max", model: "deepseek/deepseek-flash", thinking: "max", tier: "cheap" });
   assert.equal(drift(ticketAgent("deepseek/deepseek-flash", "max"), tiered, "cheap"), null);
-  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-5"), settings, "cheap"), null, "no cheap model for this provider");
-  assert.equal(drift(ticketAgent("deepseek/deepseek-flash", "max"), tiered, "strong")?.model, "anthropic/claude-opus-5-5", "an escalated agent goes back to the launch model");
+  assert.equal(drift(ticketAgent("anthropic/claude-opus-5-6"), settings, "cheap"), null, "no cheap model for this provider");
+  assert.equal(drift(ticketAgent("deepseek/deepseek-flash", "max"), tiered, "strong")?.model, "anthropic/claude-opus-5-6", "an escalated agent goes back to the launch model");
 });
 
 // The cheap tier's model per provider, or the launch choice when the provider has none (`standard`
@@ -171,8 +171,8 @@ test("a tier decided right after a restore is applied at once, not after the qui
   assert.equal(await guard.check(ticketAgent(runtime, thinking)), null, "the quiet window holds back an ordinary check");
   await guard.apply("a1");
   assert.deepEqual(calls, [
-    "model anthropic/claude-opus-5-5",
-    "announce launch anthropic/claude-opus-5-5 · thinking medium",
+    "model anthropic/claude-opus-5-6",
+    "announce launch anthropic/claude-opus-5-6 · thinking medium",
     "model deepseek/deepseek-flash",
     "thinking max",
     "announce cheap deepseek/deepseek-flash · thinking max",

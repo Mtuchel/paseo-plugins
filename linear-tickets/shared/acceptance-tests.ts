@@ -74,7 +74,7 @@ export function isStrongModel(current: { provider?: string; id?: string } | unde
   if (!wanted || !current?.id) return false;
   const running = `${current.provider ?? ""}/${current.id}`;
   if (running === wanted) return true;
-  return wanted === "anthropic/claude-opus-5-5"
+  return wanted === "anthropic/claude-opus-5-6"
     && running === "openai-codex/gpt-6.1-sol"
     && fallback?.thinking === "high"
     && Boolean(fallback.chains && fallbackSpecs(fallback.chains, wanted).includes("openai-codex/gpt-6.1-sol:high"));

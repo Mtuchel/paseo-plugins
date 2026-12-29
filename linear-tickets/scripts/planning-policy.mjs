@@ -17,7 +17,7 @@ const planning = config?.phases?.planning;
 if (!planning || typeof planning !== "object" || Array.isArray(planning)) {
   throw new Error("Expected an existing phases.planning profile; refusing to replace the configuration.");
 }
-const model = { provider: "anthropic", id: "claude-opus-5-5" };
+const model = { provider: "anthropic", id: "claude-opus-5-6" };
 const matches = planning.model?.provider === model.provider && planning.model?.id === model.id && planning.thinking === "high";
 if (check) {
   console.log(JSON.stringify({ path, matches, model: planning.model ?? null, thinking: planning.thinking ?? null }));

@@ -1247,7 +1247,7 @@ session that is not on the strong model. It is a guard against accidental routin
 shell can still write those files, a launch that never recorded the strong model is not blocked,
 and `escalate_model` lifts the block by moving the agent to the
 strong model — a cheap session that turns out to need the tests changed asks for the strong model.
-The owner-approved Opus 5.5 → GPT-6.1 Sol/high substitution also counts as strong for this test
+The owner-approved Opus 5.6 → GPT-6.1 Sol/high substitution also counts as strong for this test
 guard, but only when that launch model's configured `retry.fallbackChains` contains
 `openai-codex/gpt-6.1-sol:high` and the acting session currently reports thinking `high`. The
 extension reads that setting through the existing read-only `omp config get` command before a
@@ -1324,7 +1324,7 @@ excluded.
 
 Manual Plannotator sessions must not silently inherit a cheap launch model. On each host, run
 `node scripts/planning-policy.mjs /absolute/path/to/plannotator.json` to set only the existing
-planning profile's model to `anthropic/claude-opus-5-5`, thinking `high`. The command saves the
+planning profile's model to `anthropic/claude-opus-5-6`, thinking `high`. The command saves the
 original configuration beside it before an atomic replacement; `--check` reports drift without
 writing. Other profiles and instructions are preserved. Apply after plugin rollout and run
 `npm run smoke:planning`; Plannotator restores the pre-planning model on phase exit as usual.
@@ -1823,7 +1823,7 @@ or `cheapModels` in the plugin, or the ticket's `model:` label; changing it on o
 is undone.
 
 OMP's own fallback is left alone. When an account nears its usage reserve, omp switches the session
-to a model in the intended model's `retry.fallbackChains` (e.g. `anthropic/claude-opus-5-5` →
+to a model in the intended model's `retry.fallbackChains` (e.g. `anthropic/claude-opus-5-6` →
 `openai-codex/gpt-6.1-sol:high`). The guard treats a switch to such a model as omp's, not as drift:
 it neither restores nor announces anything. Restoring would only make omp fall back again — on
 2026-10-08 the two traded agents every 30 s to 8 min for a day, 276 restores over 69 agents.
@@ -5155,7 +5155,7 @@ Plan, tool and mode approvals remain outside this question-answer path.
 **Authority and consequences.** The versioned owner contract is
 `shared/autonomy-policy.ts` (`owner-autonomy-2026-10-19-v4`). Routine engineering, independent
 review, repairing prerequisites, meaningful fixture/test maintenance, the documented lifecycle
-on the task's own branches, and safe capable model fallback are delegated. Unavailable Opus 5.5
+on the task's own branches, and safe capable model fallback are delegated. Unavailable Opus 5.6
 does not require an owner exception: use available `openai-codex/gpt-6.1-sol`, high thinking.
 This does not configure host retry chains or authorize additional material spend.
 Its engineering passage includes the shared scope and staging delivery instruction, preserving

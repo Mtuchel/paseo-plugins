@@ -46,7 +46,7 @@
 //   `task` subagents) whose live model is not that strong model is blocked. `ctx.models.current()`
 //   is per session: omp builds each subagent's extension context on the child session's own model.
 //   The strong owner writes them after a confirmed escalation, or on the owner-approved
-//   Opus 5.5 → Sol/high substitute with a matching configured fallback chain and live high thinking.
+//   Opus 5.6 → Sol/high substitute with a matching configured fallback chain and live high thinking.
 //   Other/unknown substitutes remain blocked. `bash` writes are not checked: a routing guard,
 //   not isolation.
 // - PASEO_AGENT_ID set, LINEAR_TICKETS_ISSUE not (a Paseo session the plugin did not start for a

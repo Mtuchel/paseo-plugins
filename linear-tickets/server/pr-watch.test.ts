@@ -2533,7 +2533,7 @@ test("a crash that names a usage limit is never restarted and never counts: the 
   t.mock.method(console, "log", () => {});
   const h = harness(t, { crash: true });
   h.github.view = { ...READY, checks: [failing("PR code")] };
-  h.daemon.agent = { status: "error", lastError: "OMP RPC process exited with code 1 (usage limit retry-after: 3600 model=anthropic/claude-opus-5-5)", pendingPermissions: [] };
+  h.daemon.agent = { status: "error", lastError: "OMP RPC process exited with code 1 (usage limit retry-after: 3600 model=anthropic/claude-opus-5-6)", pendingPermissions: [] };
   const calls = await h.poll();
   assert.ok(!calls.includes("reload a1"), "the limit-resume handling starts a new agent at the reset");
   assert.ok(!calls.some((call) => call.startsWith("comment")), "no owner mention");

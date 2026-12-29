@@ -46,7 +46,7 @@ const TYPESCRIPT = new Set([".ts", ".mts", ".cts"]);
 // HOME when the host has them: agent-learn.ts reads its routing rules on every prompt.
 const PROBE_HOME_FILES = [".local/share/omp-ops/learn/routes.json"];
 // The model a probe's ctx reports: not DeepSeek, so model-policy hooks take their normal path.
-const PROBE_MODEL = { provider: "anthropic", id: "claude-opus-5-5" };
+const PROBE_MODEL = { provider: "anthropic", id: "claude-opus-5-6" };
 
 const expandHome = (value, home) => value.replace(/^~(?=\/|$)/, home);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
