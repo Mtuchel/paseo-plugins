@@ -200,6 +200,16 @@ restored_check() {
 
 # ---------------------------------------------------------------- broker host (agents-hh)
 
+# `omp update` renames the binary that running omp processes execute to omp.<ms>.<pid>.0.bak,
+# which changes their process name. Rex then treats every tab title those processes set as stale
+# and the tab names vanish until each agent sets a new title. Replacing the binary with a fresh
+# copy first leaves the running processes on the old, now unlinked file under the name `omp`;
+# `omp update` then renames only the copy, which no process runs.
+detach_running() {
+  local bin=$HOME/.local/bin/omp
+  cp -p "$bin" "$bin.swap" && mv -f "$bin.swap" "$bin" || fail "binary swap before the update failed"
+}
+
 rollback() {
   local dir=$1 reason=$2 bin=$HOME/.local/bin/omp
   log "rolling back to $FROM: $reason"
@@ -225,6 +235,7 @@ server() {
   dir=$(backup) || exit 1
   cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
   planning_check; BASE=$GATE; BASE_WHY=$GATE_WHY
+  detach_running
   omp update >>"$DIR/update.log" 2>&1 || rollback "$dir" "omp update failed"
   [ "$(version)" = "$TARGET" ] || rollback "$dir" "installed version is '$(version)', expected $TARGET"
   smoke || rollback "$dir" "model smoke test failed on $TARGET before the broker restart"
@@ -282,6 +293,7 @@ client() {
   planning_check; BASE=$GATE; BASE_WHY=$GATE_WHY
   if [ "$ROLE" = client ]; then
     cp -p "$HOME/.local/bin/omp" "$dir/omp" || fail "binary backup failed"
+    detach_running
     omp update >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "omp update failed"
     [ "$(version)" = "$TARGET" ] || client_rollback "$dir" "installed version is '$(version)', expected $TARGET"
     omp auth-broker status >>"$DIR/update.log" 2>&1 || client_rollback "$dir" "broker unreachable from omp $TARGET"
