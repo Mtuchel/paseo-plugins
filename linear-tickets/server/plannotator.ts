@@ -76,7 +76,8 @@ const ADVISOR_VERDICTS: Record<string, string> = {
 const NO_ADVISOR_VERDICT = "no verdict on record for this exact plan text";
 
 export type PlannotatorRow = { title: string; url?: string; detail?: string };
-export type OpenedEvent = { type: "opened"; agentId: string | null; localUrl: string; remoteUrl: string | null; at: string };
+// `problem`: why the review could not be published in the tailnet (then `remoteUrl` is null).
+export type OpenedEvent = { type: "opened"; agentId: string | null; localUrl: string; remoteUrl: string | null; problem?: string; at: string };
 // `parked`: a parked plan's decision, reported by the central Plannotator host (parked.ts), which
 // names its review (`review`: its server's address and start time).
 export type DecidedEvent = { type: "decided"; agentId: string | null; approved: boolean; feedback?: string; planUri?: string; planContent?: string; parked?: true; review?: { localUrl: string; servedAt: string }; at: string };
@@ -164,7 +165,7 @@ export function parseEvent(raw: string): PlannotatorEvent | null {
   const agentId = typeof event.agentId === "string" && event.agentId ? event.agentId : null;
   const at = typeof event.at === "string" ? event.at : new Date().toISOString();
   if (event.type === "opened" && typeof event.localUrl === "string") {
-    return { type: "opened", agentId, localUrl: event.localUrl, remoteUrl: typeof event.remoteUrl === "string" ? event.remoteUrl : null, at };
+    return { type: "opened", agentId, localUrl: event.localUrl, remoteUrl: typeof event.remoteUrl === "string" ? event.remoteUrl : null, ...(typeof event.problem === "string" ? { problem: event.problem } : {}), at };
   }
   if (event.type === "decided" && typeof event.approved === "boolean") {
     const review = event.review && typeof event.review === "object" ? event.review as Record<string, unknown> : null;
@@ -997,6 +998,7 @@ export class PlannotatorBridge {
 
   private async deliver(event: PlannotatorEvent, agentId: string, paseo: PaseoApi, name: string, review: ReviewGeneration | null): Promise<void> {
     if (event.type === "decided") return this.intakeDecision(event, agentId, name);
+    if (event.type === "opened" && event.problem) console.error(`[linear-tickets] ${event.localUrl} has no tailnet link, so the review inbox leaves it out: ${event.problem}`);
     if (event.type === "opened") return withPriority("owner", "plan review", () => this.deliverOpened(event, agentId, paseo, review!));
     if (event.type === "advised") {
       await this.remember(agentId, { verdict: event.verdict, hash: event.hash });

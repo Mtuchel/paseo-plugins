@@ -5,7 +5,8 @@
 //      bridge opens the review on this machine unless the risk policy approves it first.
 // When the event cannot be recorded, the hook opens the review itself (the normal desktop behaviour).
 // The plugin's ReviewLinks (review-links.ts) removes the route once the review server stops.
-// It must exit quickly and never fail loudly: Plannotator only needs "a browser was opened".
+// It must never fail loudly: Plannotator only needs "a browser was opened". Why publishing failed goes
+// into the event (`problem`), and the plugin logs it.
 export const PLANNOTATOR_OPEN_SOURCE = String.raw`import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -33,10 +34,22 @@ function openLocally(url) {
   try { spawn(opener, [url], { detached: true, stdio: "ignore" }).on("error", () => {}).unref(); } catch {}
 }
 
+// Tailscale refuses a change made while another one is written ("etag mismatch"), and the central
+// host publishes every parked plan at once when it starts: such a refusal is tried again.
+const PUBLISH_MS = 30000;
 function publish(port) {
-  const output = execFileSync(tailscale(), ["serve", "--bg", "--https=" + port, "http://127.0.0.1:" + port], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
-  const found = output.match(new RegExp("https://[^\\s/]+:" + port + "\\b"));
-  return found ? found[0] : null;
+  const deadline = Date.now() + PUBLISH_MS;
+  for (;;) {
+    try {
+      const output = execFileSync(tailscale(), ["serve", "--bg", "--https=" + port, "http://127.0.0.1:" + port], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
+      const found = output.match(new RegExp("https://[^\\s/]+:" + port + "\\b"));
+      if (!found) throw new Error("tailscale serve named no address");
+      return found[0];
+    } catch (error) {
+      if (!/etag mismatch/i.test(String(error.stderr ?? "")) || Date.now() > deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 + Math.random() * 450);
+    }
+  }
 }
 
 function record(event) {
@@ -52,16 +65,18 @@ function record(event) {
 const url = process.argv[2];
 if (url) {
   let remoteUrl = null;
+  let problem = null;
   const local = localPort(url);
   if (local) {
     try {
-      const origin = publish(local.port);
-      if (origin) remoteUrl = origin + local.path;
-    } catch {}
+      remoteUrl = publish(local.port) + local.path;
+    } catch (error) {
+      problem = (String(error.stderr ?? "").trim() || String(error.message)).slice(0, 500);
+    }
   }
   let recorded = false;
   try {
-    recorded = record({ type: "opened", agentId: process.env.PASEO_AGENT_ID ?? null, localUrl: url, remoteUrl, at: new Date().toISOString() });
+    recorded = record({ type: "opened", agentId: process.env.PASEO_AGENT_ID ?? null, localUrl: url, remoteUrl, ...(problem ? { problem } : {}), at: new Date().toISOString() });
   } catch {}
   if (!recorded) openLocally(url);
 }
