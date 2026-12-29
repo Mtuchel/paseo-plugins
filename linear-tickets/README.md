@@ -1730,7 +1730,8 @@ this:
 - **system-prompt-hook**: no omp extension (the `extensions:` list of `~/.omp/agent/config.yml`
   and everything in `~/.omp/agent/extensions/`) may return `systemPrompt` from
   `before_agent_start`. Each one is loaded in its own child process (TypeScript through the
-  plugin's `tsx`) against a stub `pi`, with a private `HOME` and `PASEO_HOME`; its `session_start`
+  plugin's `tsx`) against a stub `pi`, with a private `HOME` and `PASEO_HOME` (holding only a copy
+  of `~/.local/share/omp-ops/learn/routes.json`, if the host has it); its `session_start`
   handlers run first, then every `before_agent_start` handler with a stub event and a
   non-DeepSeek model. An extension that cannot be loaded or called under the stub is listed as
   not checked, not as a failure. Blind spots: a handler that returns `systemPrompt` only for
