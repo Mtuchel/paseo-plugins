@@ -3151,6 +3151,11 @@ plugin checks each open review's server; after two failed checks it removes that
 `tailscale serve` route and marks the review closed. Only ports recorded there are ever turned
 off. When `:8444` cannot be published, the per-review link is posted as before.
 
+A review without a tailnet link is missing from the inbox; the plugin log says why (“has no tailnet
+link”). `must be root to serve a path or Unix socket` means some `tailscale serve` route on the host
+serves a file or directory: tailscaled then refuses every change by a non-root user. Serve that file
+through a local web server instead.
+
 **Allowed host names.** Plannotator 0.29.6 and later answers only Host names it knows (loopback
 and those in `PLANNOTATOR_ALLOWED_HOSTS`); anything else gets “Plannotator refused this request:
 the hostname … is not one this session answers on”. Review links keep this host's MagicDNS name

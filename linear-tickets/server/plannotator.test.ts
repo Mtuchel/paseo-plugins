@@ -68,6 +68,32 @@ test("the browser hook publishes the port in the tailnet and records the link fo
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
+test("the browser hook publishes again after a colliding serve change, and records any other refusal", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-plannotator-hook-"));
+  try {
+    const paths = plannotatorPaths(home);
+    const launcher = await writeOpenScript(paths, { execPath: process.execPath, electron: false });
+    const tailscale = join(home, "tailscale");
+    const tries = join(home, "tries");
+    const opened = async (body: string) => {
+      await rm(paths.events, { recursive: true, force: true });
+      await rm(tries, { force: true });
+      await writeFile(tailscale, `#!/bin/sh\necho x >> "${tries}"\n${body}`);
+      await chmod(tailscale, 0o755);
+      await exec(launcher, ["http://localhost:41234"], { env: { ...process.env, PASEO_AGENT_ID: "agent-7", LINEAR_TICKETS_TAILSCALE: tailscale } });
+      const [name] = (await readdir(paths.events)).filter((file) => file.endsWith(".json"));
+      return { event: parseEvent(await readFile(join(paths.events, name), "utf8")), tries: (await readFile(tries, "utf8")).trim().split("\n").length };
+    };
+    const collided = await opened(`if [ "$(wc -l < "${tries}")" -lt 3 ]; then echo "sending serve config: Preconditions failed: etag mismatch" >&2; exit 1; fi\necho "https://host.tail1.ts.net:41234/"`);
+    assert.deepEqual({ ...collided.event, at: "t" }, { type: "opened", agentId: "agent-7", localUrl: "http://localhost:41234", remoteUrl: "https://host.tail1.ts.net:41234", at: "t" });
+    assert.equal(collided.tries, 3);
+    const refusal = "sending serve config: 401 Unauthorized: must be root to serve a path or Unix socket";
+    const refused = await opened(`echo "${refusal}" >&2; exit 1`);
+    assert.deepEqual({ ...refused.event, at: "t" }, { type: "opened", agentId: "agent-7", localUrl: "http://localhost:41234", remoteUrl: null, problem: refusal, at: "t" });
+    assert.equal(refused.tries, 1, "only a collision is worth another try");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
 test("events are validated; unknown shapes are rejected", () => {
   assert.equal(parseEvent("nope"), null);
   assert.equal(parseEvent(JSON.stringify({ type: "opened" })), null);
