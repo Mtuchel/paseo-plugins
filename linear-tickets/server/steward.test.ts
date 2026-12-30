@@ -838,6 +838,35 @@ test("one pass reads the agent registry a bounded number of times, however many 
   }
 });
 
+// The store is one file that every write rewrites whole: with hundreds of tickets, a write per ticket
+// kept a host's disk busy all the time.
+test("a pass over quiet tickets writes the store as often for sixteen as for four", async (t) => {
+  const run = async (count: number) => {
+    const issues = Array.from({ length: count }, (_, index) => ticketIssue({ id: `i${index + 1}`, identifier: `ENG-${index + 1}` }));
+    const roots = new Map<string, any>(issues.map((issue) => [issue.id, { roots: [{ id: `root-${issue.id}`, status: "running", createdAt: at(10), updatedAt: at(1), labels: {} }], ghosts: new Set<string>() }]));
+    const f = await passFixture(t, { issues, records: issues.map((issue) => recordFor(issue.id, issue.identifier)), roots });
+    const update = t.mock.method(f.store, "update");
+    await f.pass();
+    for (const issue of issues) assert.equal((await f.ticket(issue.id))?.situation, "moving");
+    return update.mock.callCount();
+  };
+  assert.equal(await run(16), await run(4));
+});
+
+test("a ticket whose record cannot be updated does not hold up the others", async (t) => {
+  const issues = [1, 2].map((n) => ticketIssue({ id: `i${n}`, identifier: `ENG-${n}` }));
+  const f = await passFixture(t, { issues, records: issues.map((issue) => recordFor(issue.id, issue.identifier)) });
+  const ticket = f.store.ticket.bind(f.store);
+  t.mock.method(f.store, "ticket", (...args: Parameters<typeof ticket>) => {
+    const record = ticket(...args);
+    if (args[1] === "i1") { record.situation = "landed"; throw new Error("broken record"); }
+    return record;
+  });
+  await f.pass();
+  assert.equal(await f.ticket("i1"), undefined, "nothing half-written is kept");
+  assert.ok((await f.ticket("i2"))?.responsibility);
+});
+
 test("deliberate waits are untouched by a whole pass", async (t) => {
   const held = ticketIssue({ id: "i2", identifier: "ENG-2", labels: [{ id: "l1", name: "paseo" }, { id: "l2", name: "paseo-hold" }] });
   const planned = ticketIssue({ id: "i3", identifier: "ENG-3", status: "Plan review", statusType: "started" });

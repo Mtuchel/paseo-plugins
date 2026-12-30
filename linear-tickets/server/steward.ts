@@ -1142,7 +1142,22 @@ export class Steward {
     // start, so a new backlog does not go ahead of a ticket last acted on days ago.
     const turn = new Map(candidates.map(({ ticket }) => [ticket, stewardActionAt(ticket) ?? (Date.parse(ticket.since) || 0)]));
     candidates.sort((a, b) => turn.get(a.ticket)! - turn.get(b.ticket)! || a.issue.identifier.localeCompare(b.issue.identifier));
-    for (const candidate of candidates) {
+    // Every ticket's situation in one write, before any action: the store is one file, and a write per
+    // ticket rewrote all of it hundreds of times a pass. A ticket whose record cannot be updated keeps
+    // it as it was and is left out of this pass.
+    const observed = await this.deps.store.update((file) => candidates.filter((candidate) => {
+      const { id, identifier } = candidate.issue;
+      const before = structuredClone(file.tickets[id]);
+      try {
+        this.observe(file, candidate, now);
+        return true;
+      } catch (error) {
+        if (before) file.tickets[id] = before; else delete file.tickets[id];
+        console.error(`[linear-tickets] ${identifier}: the steward failed: ${message(error)}; the next pass retries`);
+        return false;
+      }
+    }));
+    for (const candidate of observed) {
       if (!this.alive()) return;
       try {
         await this.ticket(paseo, settings, names, candidate, pass, now);
@@ -1323,61 +1338,65 @@ export class Steward {
     return "stale";
   }
 
-  // One ticket: record its situation, then take its one action (if the cap allows it). A ticket
-  // whose start admission deferred stays queued and retries the same action on every pass, without
-  // spending a restart or a refusal; the recovery budgets are rolling 24-hour windows that only the
-  // owner's own retry clears.
-  private async ticket(paseo: PaseoApi, settings: PluginSettings, names: DispatchLabels & { trigger: string }, candidate: Candidate, pass: Pass, now: number): Promise<void> {
+  // One ticket's situation and responsibility as this pass found them, recorded in the store's file.
+  private observe(file: StewardFile, candidate: Candidate, now: number): void {
     const { issue, facts, situation } = candidate;
     const previous = candidate.ticket;
     // The situation's age: kept while it does not change, so the grace and the flow view can tell a
     // ticket that just got stuck from one that has been for hours.
     const since = previous.situation === situation ? previous.since : this.iso(now);
     const root = newestLiveRoot(candidate.roots);
-    await this.deps.store.update((file) => {
-      const ticket = this.deps.store.ticket(file, issue.id, issue.identifier, this.iso(now));
-      ticket.situation = situation;
-      ticket.since = since;
-      ticket.at = this.iso(now);
-      const old = ticket.responsibility;
-      const stage = stageEvidence(issue, facts, old?.observedStage);
-      const agentId = root?.id ?? old?.agentId ?? null;
-      const changedOwner = !old || old.host !== this.host || old.agentId !== agentId;
-      const advanced = Boolean(old && stageAdvanced(old.observedStage, stage));
-      const nextAction = facts.deliberate ? `Recheck ${facts.deliberate}` : facts.blocker ? `Recheck blocker ${facts.blocker}` : facts.watchdog === "queued" ? "Recheck retired worker replacement admission" : ticket.diagnostic && ticket.diagnostic.state !== "done" ? "Read diagnostic verdict" : STEWARD_ACTION[situation] ?? "Verify stage advancement";
-      ticket.responsibility = {
-        generation: changedOwner ? randomUUID() : old.generation,
-        generationAt: changedOwner ? this.iso(now) : old.generationAt ?? old.observedAt,
-        agentId, host: this.host, nextAction,
-        waitReason: facts.deliberate ?? facts.blocker ?? (facts.watchdog === "queued" ? "Retired implementation worker; replacement admission pending" : ticket.queued?.reason ?? null),
-        nextCheckAt: this.iso(now + CONTROL_CHECK_MS),
-        observedStage: stage, observedAt: old?.observedAt ?? this.iso(now),
-        lastVerifiedAdvancementAt: advanced ? this.iso(now) : old?.lastVerifiedAdvancementAt ?? null,
-      };
-      if (advanced) {
-        if (ticket.recoveryObservation && !ticket.recoveryObservation.advancedAt && Date.parse(ticket.recoveryObservation.at) <= now) {
-          ticket.recoveryObservation.advancedAt = this.iso(now);
-          ticket.recoveryOutcomes ??= {};
-          ticket.recoveryOutcomes["advancement-after-recovery"] = (ticket.recoveryOutcomes["advancement-after-recovery"] ?? 0) + 1;
-        }
-        ticket.diagnosticRequested = null;
-        // Advancement does not cancel the router's independently drained delivery operation.
-        if (ticket.continuation && ["started", "cancelled"].includes(ticket.continuation.status)) ticket.continuation = null;
+    const ticket = this.deps.store.ticket(file, issue.id, issue.identifier, this.iso(now));
+    ticket.situation = situation;
+    ticket.since = since;
+    ticket.at = this.iso(now);
+    const old = ticket.responsibility;
+    const stage = stageEvidence(issue, facts, old?.observedStage);
+    const agentId = root?.id ?? old?.agentId ?? null;
+    const changedOwner = !old || old.host !== this.host || old.agentId !== agentId;
+    const advanced = Boolean(old && stageAdvanced(old.observedStage, stage));
+    const nextAction = facts.deliberate ? `Recheck ${facts.deliberate}` : facts.blocker ? `Recheck blocker ${facts.blocker}` : facts.watchdog === "queued" ? "Recheck retired worker replacement admission" : ticket.diagnostic && ticket.diagnostic.state !== "done" ? "Read diagnostic verdict" : STEWARD_ACTION[situation] ?? "Verify stage advancement";
+    ticket.responsibility = {
+      generation: changedOwner ? randomUUID() : old.generation,
+      generationAt: changedOwner ? this.iso(now) : old.generationAt ?? old.observedAt,
+      agentId, host: this.host, nextAction,
+      waitReason: facts.deliberate ?? facts.blocker ?? (facts.watchdog === "queued" ? "Retired implementation worker; replacement admission pending" : ticket.queued?.reason ?? null),
+      nextCheckAt: this.iso(now + CONTROL_CHECK_MS),
+      observedStage: stage, observedAt: old?.observedAt ?? this.iso(now),
+      lastVerifiedAdvancementAt: advanced ? this.iso(now) : old?.lastVerifiedAdvancementAt ?? null,
+    };
+    if (advanced) {
+      if (ticket.recoveryObservation && !ticket.recoveryObservation.advancedAt && Date.parse(ticket.recoveryObservation.at) <= now) {
+        ticket.recoveryObservation.advancedAt = this.iso(now);
+        ticket.recoveryOutcomes ??= {};
+        ticket.recoveryOutcomes["advancement-after-recovery"] = (ticket.recoveryOutcomes["advancement-after-recovery"] ?? 0) + 1;
       }
-      // A queue entry that no longer describes the ticket is dropped; the ticket moved on.
-      if (ticket.queued && situation !== "queued") ticket.queued = null;
-      // A park whose blocker finished or whose date arrived is over: the record goes, and the
-      // ticket is classified and recovered like any other on this same pass.
-      if (ticket.parked && !facts.parked) {
-        ticket.log = [...ticket.log, { at: this.iso(now), action: "park ended: its blocker finished or its date arrived" }].slice(-LOG_LIMIT);
-        ticket.parked = null;
-      }
-      if (ticket.claim?.state === "claimed" && this.clock() - Date.parse(ticket.claim.at) >= CLAIM_GRACE_MS) {
-        ticket.claim = { ...ticket.claim, state: "failed", result: "outcome unknown after a restart" };
-      }
-    });
+      ticket.diagnosticRequested = null;
+      // Advancement does not cancel the router's independently drained delivery operation.
+      if (ticket.continuation && ["started", "cancelled"].includes(ticket.continuation.status)) ticket.continuation = null;
+    }
+    // A queue entry that no longer describes the ticket is dropped; the ticket moved on.
+    if (ticket.queued && situation !== "queued") ticket.queued = null;
+    // A park whose blocker finished or whose date arrived is over: the record goes, and the
+    // ticket is classified and recovered like any other on this same pass.
+    if (ticket.parked && !facts.parked) {
+      ticket.log = [...ticket.log, { at: this.iso(now), action: "park ended: its blocker finished or its date arrived" }].slice(-LOG_LIMIT);
+      ticket.parked = null;
+    }
+    if (ticket.claim?.state === "claimed" && this.clock() - Date.parse(ticket.claim.at) >= CLAIM_GRACE_MS) {
+      ticket.claim = { ...ticket.claim, state: "failed", result: "outcome unknown after a restart" };
+    }
+  }
+
+  // One ticket, its situation already recorded (observe): take its one action (if the cap allows it). A ticket
+  // whose start admission deferred stays queued and retries the same action on every pass, without
+  // spending a restart or a refusal; the recovery budgets are rolling 24-hour windows that only the
+  // owner's own retry clears.
+  private async ticket(paseo: PaseoApi, settings: PluginSettings, names: DispatchLabels & { trigger: string }, candidate: Candidate, pass: Pass, now: number): Promise<void> {
+    const { issue, facts, situation } = candidate;
     const stored = (await this.deps.store.read()).tickets[issue.id];
     candidate.ticket = stored;
+    const since = stored.since;
     if ((this.enabled || (stored.diagnostic && stored.diagnostic.state !== "done")) && await this.recovery(paseo, settings, names, candidate, pass, now)) return;
     // A claim whose outcome is unknown is never repeated blindly: the ticket waits for the grace.
     if (stored?.claim?.state === "claimed") {
