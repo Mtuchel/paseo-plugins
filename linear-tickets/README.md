@@ -3713,7 +3713,9 @@ action, the restart and refusal budgets of the last 24 hours, the verifier and t
 effect is claimed there **before** it runs, like the watchdog's steps, so a reload never repeats one
 blindly; a claimed action still claimed after its grace ends counts as failed and is not retried
 forever. The pass is level-triggered: missed events do not matter, because every pass recomputes
-from Linear, the handover records, the agent listing and the pull request watch's own state.
+from Linear, the handover records, the agent listing and the pull request watch's own state. A pass
+records the situation of all its tickets in one write before its first action; only an action writes
+again, because every write rewrites the whole file.
 
 **Cadence and cost.** Independent, non-overlapping one-minute watchdog and steward ticks run
 alongside the slower PR and dispatch passes. They retain cross-instance leases and stop admitting
